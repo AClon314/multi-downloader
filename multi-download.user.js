@@ -1,0 +1,1655 @@
+// ==UserScript==
+// @name         多方案下载器 · Multi-Strategy Downloader
+// @name:en      Multi-Strategy Downloader
+// @namespace    https://github.com/userscript/multi-downloader
+// @version      1.0.0
+// @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
+// @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
+// @author       you
+// @match        *://*/*
+// @grant        GM_download
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_notification
+// @grant        GM_info
+// @connect      *
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+/* eslint-disable no-empty */
+(function () {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // 0. 单例守卫（SPA 重复注入 / 多用户脚本同时加载）
+  // ---------------------------------------------------------------------------
+  const NS = '__MSDL_v1__';
+  if (window.top !== window.self) return;
+  if (window[NS]) return;
+
+  const VERSION = '1.0.0';
+  const KB = 1024;
+  const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
+
+  // ---------------------------------------------------------------------------
+  // 1. GM API 适配层（Tampermonkey / Violentmonkey / Userscripts 都能跑）
+  //    TM 4+ 与 VM 2.12+ 同时提供 GM.* 与 GM_*；旧的只给 GM_*
+  // ---------------------------------------------------------------------------
+  const GMAPI = (function () {
+    const mod = typeof GM !== 'undefined' && GM ? GM : null;
+    const g = typeof globalThis !== 'undefined' ? globalThis : window;
+    const pick = (legacy, modern) => {
+      if (mod && typeof mod[modern] === 'function') return mod[modern].bind(mod);
+      if (typeof g[legacy] === 'function') return g[legacy].bind(g);
+      return null;
+    };
+    let info = null;
+    try {
+      info = (mod && mod.info) || (typeof GM_info !== 'undefined' ? GM_info : null);
+    } catch (_) {}
+    const api = {
+      mod,
+      info,
+      download: pick('GM_download', 'download'),
+      xhr: pick('GM_xmlhttpRequest', 'xmlHttpRequest'),
+      registerMenu: pick('GM_registerMenuCommand', 'registerMenuCommand'),
+      getValue: pick('GM_getValue', 'getValue'),
+      setValue: pick('GM_setValue', 'setValue'),
+      notification: pick('GM_notification', 'notification'),
+    };
+    Object.defineProperty(api, 'hasDownload', { get: () => !!api.download });
+    Object.defineProperty(api, 'hasXhr', { get: () => !!api.xhr });
+    return api;
+  })();
+
+  const managerName = (() => {
+    try {
+      const s = GMAPI.info && GMAPI.info.script;
+      if (GMAPI.info && GMAPI.info.scriptHandler) return GMAPI.info.scriptHandler;
+      return s ? 'userscript manager' : 'unknown';
+    } catch (_) {
+      return 'unknown';
+    }
+  })();
+
+  // ---- 简单键值存储（GM_setValue 优先，回落 localStorage） -------------------
+  const LS_KEY = 'msdl.settings.v1';
+  const lsStore = {
+    get(k, d) {
+      try {
+        const raw = localStorage.getItem(LS_KEY);
+        const o = raw ? JSON.parse(raw) : {};
+        return k in o ? o[k] : d;
+      } catch (_) {
+        return d;
+      }
+    },
+    set(k, v) {
+      try {
+        const raw = localStorage.getItem(LS_KEY);
+        const o = raw ? JSON.parse(raw) : {};
+        o[k] = v;
+        localStorage.setItem(LS_KEY, JSON.stringify(o));
+      } catch (_) {}
+    },
+  };
+  async function kvGet(key, fallback) {
+    if (!GMAPI.getValue) return lsStore.get(key, fallback);
+    try {
+      const v = GMAPI.getValue(key, fallback);
+      return v && typeof v.then === 'function' ? await v : v;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  async function kvSet(key, value) {
+    if (!GMAPI.setValue) return lsStore.set(key, value);
+    try {
+      const r = GMAPI.setValue(key, value);
+      if (r && typeof r.then === 'function') await r;
+    } catch (_) {
+      lsStore.set(key, value);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. 文本/字节/文件名工具
+  // ---------------------------------------------------------------------------
+  function fmtBytes(n) {
+    if (n == null || !isFinite(n) || n < 0) return '—';
+    if (n < KB) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n, i = -1;
+    do { v /= KB; i++; } while (v >= KB && i < units.length - 1);
+    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[i];
+  }
+  function fmtSpeed(n) {
+    return !n || !isFinite(n) || n <= 0 ? '—' : fmtBytes(n) + '/s';
+  }
+  function fmtEta(sec) {
+    if (sec == null || !isFinite(sec) || sec < 0) return '—';
+    if (sec < 1) return '<1s';
+    const p = (x) => String(Math.floor(x)).padStart(2, '0');
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+    return h ? h + ':' + p(m) + ':' + p(s) : p(m) + ':' + p(s);
+  }
+  function pct(loaded, total) {
+    if (!total || total <= 0) return null;
+    return Math.max(0, Math.min(100, (loaded / total) * 100));
+  }
+
+  const ILLEGAL_CHARS = /[\\/:*?"<>|\u0000-\u001f\u007f]/g;
+  const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+  function splitName(name) {
+    const s = String(name || '');
+    const i = s.lastIndexOf('.');
+    if (i <= 0 || i === s.length - 1) return { base: s, ext: '' };
+    return { base: s.slice(0, i), ext: s.slice(i) };
+  }
+
+  /** 通用于 Windows/macOS/Linux 的安全文件名 */
+  function sanitizeName(name, fallback) {
+    let n = String(name == null ? '' : name)
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(ILLEGAL_CHARS, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^[.\s]+/, '')
+      .replace(/[.\s]+$/, '');
+    if (!n) n = fallback || 'download';
+    if (WIN_RESERVED.test(n) || WIN_RESERVED.test(splitName(n).base)) n = '_' + n;
+    if (n.length > 180) {
+      const { base, ext } = splitName(n);
+      n = base.slice(0, Math.max(1, 180 - ext.length)) + ext;
+    }
+    return n;
+  }
+
+  function basenameFromUrl(u) {
+    try {
+      const url = new URL(u, location.href);
+      if (url.protocol === 'data:' || url.protocol === 'blob:') return 'download';
+      let seg = url.pathname.split('/').filter(Boolean).pop();
+      if (seg) {
+        try { seg = decodeURIComponent(seg); } catch (_) {}
+      }
+      if (!seg) seg = url.hostname || 'download';
+      return sanitizeName(seg, 'download');
+    } catch (_) {
+      return 'download';
+    }
+  }
+
+  function parseContentDisposition(cd) {
+    if (!cd) return null;
+    let m = /filename\*\s*=\s*([^']*)'[^']*'([^;]*)/i.exec(cd);
+    if (m) {
+      let v = m[2].trim().replace(/^"(.*)"$/, '$1');
+      try { return sanitizeName(decodeURIComponent(v), null); } catch (_) { return sanitizeName(v, null); }
+    }
+    m = /filename\s*=\s*"([^"]*)"/i.exec(cd) || /filename\s*=\s*([^;]+)/i.exec(cd);
+    if (m) {
+      let v = m[1].trim();
+      // 常见乱码兜底：latin1 解出来的 UTF-8 字节序列
+      try {
+        if (/[ÃÂ][\x80-\xbf]/.test(v)) v = decodeURIComponent(escape(v));
+      } catch (_) {}
+      return sanitizeName(v, null);
+    }
+    return null;
+  }
+
+  function getHeader(rawHeaders, name) {
+    if (!rawHeaders) return null;
+    const re = new RegExp('^' + name.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\s*:\\s*(.*)$', 'im');
+    const m = re.exec(String(rawHeaders));
+    return m ? m[1].trim() : null;
+  }
+
+  /** 文件名模板：{name}{ext}{orig}{host}{title}{date}{time}{ts}{index}{total}{strategy} */
+  function applyTemplate(tpl, ctx) {
+    const orig = ctx.orig || 'download';
+    const { base, ext } = splitName(orig);
+    const now = new Date();
+    const p2 = (x) => String(x).padStart(2, '0');
+    const vars = {
+      name: base,
+      ext: ext,
+      orig: orig,
+      host: (() => { try { return new URL(ctx.url, location.href).hostname.replace(/^www\./, ''); } catch (_) { return 'file'; } })(),
+      title: sanitizeName(document.title || '', 'page'),
+      date: '' + now.getFullYear() + p2(now.getMonth() + 1) + p2(now.getDate()),
+      time: p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds()),
+      ts: String(Date.now()),
+      index: String(ctx.index == null ? 1 : ctx.index),
+      total: String(ctx.totalItems == null ? 1 : ctx.totalItems),
+      strategy: String(ctx.strategy || ''),
+      url: String(ctx.url || ''),
+    };
+    let out = String(tpl == null || tpl === '' ? '{name}{ext}' : tpl).replace(/\{(\w+)\}/g, (m, k) =>
+      Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : m
+    );
+    // 模板展开后可能出现 "a..bin" 之类，交给 sanitize 收尾
+    out = out.replace(/\.{2,}/g, '.');
+    return sanitizeName(out, 'download');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. 通用 GM 请求包装（TM 的同步句柄 + VM 的 Promise 句柄统一成 {promise, abort}）
+  // ---------------------------------------------------------------------------
+  function gmXhr(details) {
+    const d = Object.assign({ method: 'GET', responseType: 'arraybuffer', timeout: 0 }, details);
+    let handle = null;
+    let settled = false;
+    const promise = new Promise((resolve, reject) => {
+      if (!GMAPI.hasXhr) {
+        reject(new Error('当前环境不支持 GM_xmlhttpRequest'));
+        return;
+      }
+      const settle = (fn, v) => { if (!settled) { settled = true; fn(v); } };
+      let ret;
+      try {
+        ret = GMAPI.xhr(
+          Object.assign({}, d, {
+            onprogress: (e) => { try { d.onprogress && d.onprogress(e); } catch (_) {} },
+            onload: (r) => { try { d.onload && d.onload(r); } catch (_) {} settle(resolve, r); },
+            onerror: (e) => {
+              try { d.onerror && d.onerror(e); } catch (_) {}
+              settle(reject, new Error('GM_xmlhttpRequest 网络错误' + (e && e.error ? '：' + e.error : '')));
+            },
+            ontimeout: () => settle(reject, new Error('GM_xmlhttpRequest 超时')),
+            onabort: () => settle(reject, new Error('已中止')),
+          })
+        );
+      } catch (e) {
+        settle(reject, e);
+        return;
+      }
+      // VM 返回带 abort 的 Promise；TM 4 返回 Promise；旧实现返回同步句柄
+      if (ret && typeof ret.abort === 'function') {
+        handle = ret;
+        if (typeof ret.then === 'function') ret.catch(() => {});
+      } else if (ret && typeof ret.then === 'function') {
+        ret.catch(() => {});
+        handle = { abort() { try { ret.then((r) => r && r.abort && r.abort(), () => {}); } catch (_) {} } };
+      }
+    });
+    return {
+      promise,
+      abort() {
+        if (settled) return;
+        try { handle && handle.abort && handle.abort(); } catch (_) {}
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. 落盘工具
+  // ---------------------------------------------------------------------------
+  const savedUrls = new Set();
+  function saveBlobToDisk(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    savedUrls.add(url);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    a.remove();
+    // 留足时间给浏览器读取 blob，避免大文件 "失败 - 已删除"
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} savedUrls.delete(url); }, 5 * 60 * 1000);
+  }
+
+  function saveTextFallback(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. 方案注册表 + 能力矩阵（UI 里也用来生成"方案说明"）
+  // ---------------------------------------------------------------------------
+  /**
+   * progress: 'fine' 细粒度字节进度 / 'coarse' 由管理器上报 / 'none' 无
+   * memory:   'disk' 直接落盘 / 'low' 流式写盘 / 'ram' 整文件进内存
+   */
+  const STRATEGIES = {
+    gm_download: {
+      label: 'GM_download（扩展原生下载）',
+      short: 'GM_download',
+      progress: 'coarse',
+      memory: 'disk',
+      crossOrigin: true,
+      extraHeaders: 'part',
+      rename: true,
+      resume: '由下载管理器决定',
+      code: 'st_gm_download',
+      available: () => GMAPI.hasDownload,
+      why: '油猴脚本的"官方"下载口：请求由扩展后台发出，天然绕过 CORS，直接写进系统下载目录，大文件不占页面内存。多数管理器还支持 saveAs 弹窗、断点/续传（TM native 模式）、onprogress。',
+      good: '大文件（几百 MB~GB）、需要跨域 / 需要 cookie 之外的鉴权头、想默认落到"下载"目录、要与其他下载任务统一排队。',
+      bad: '拿不到原始字节（不能解密/转码后再存）；改名只能在发起时一次性生效；文件名不能带目录；有的管理器限制并发数、个别版本 onprogress 的 total 为 0；对 blob:/data: URL 无效。',
+    },
+    gm_xhr_blob: {
+      label: 'GM_xmlhttpRequest → Blob',
+      short: 'GM_xhr',
+      progress: 'fine',
+      memory: 'ram',
+      crossOrigin: true,
+      extraHeaders: true,
+      rename: true,
+      resume: '不支持（可 abort 后重下）',
+      code: 'st_gm_xhr_blob',
+      available: () => GMAPI.hasXhr,
+      why: '在扩展层做 XHR 再交给页面落盘：同样绕过 CORS，且能拿到完整响应头（Content-Disposition / Content-Length / Content-Type），配合 onprogress 给出精确进度。',
+      good: '需要精确进度条、需要读响应头猜文件名、需要在保存前做一次字节级加工（校验/解包/改扩展名）、中小文件（建议 < 1 GB）。',
+      bad: '整文件进内存：大文件容易 OOM 或卡顿，且字节要在扩展与页面间再拷一次；不支持断点续传；超时由扩展控制。',
+    },
+    fetch_blob: {
+      label: 'fetch + ReadableStream → Blob',
+      short: 'fetch',
+      progress: 'fine',
+      memory: 'ram',
+      crossOrigin: false,
+      extraHeaders: true,
+      rename: true,
+      resume: '不支持',
+      code: 'st_fetch_blob',
+      available: () => typeof window.fetch === 'function',
+      why: '纯页面能力，用 ReadableStream 逐块读，进度最细腻（每块都能触发），自带页面 cookie/凭据，同源或带 CORS 的接口毫无摩擦。',
+      good: '同源文件、开放了 CORS 的 CDN/对象存储、需要携带页面登录态、要在浏览器里做流式加工（解密、解压、转码）后落盘。',
+      bad: '受 CORS 限制（无 Access-Control-Allow-Origin 直接失败，而且暴露不了 Content-Disposition 等头）；仍然要攒成 Blob 才能触发下载，大文件吃内存；不能静默写盘。',
+    },
+    fetch_to_file: {
+      label: 'File System Access 流式写盘',
+      short: 'FS Access',
+      progress: 'fine',
+      memory: 'low',
+      crossOrigin: false,
+      extraHeaders: true,
+      rename: true,
+      needsGesture: true,
+      resume: '不支持（可 seek 续写，本脚本未实现）',
+      code: 'st_fetch_to_file',
+      available: () => typeof window.showSaveFilePicker === 'function' && window.isSecureContext,
+      why: '真正做到"边下边写盘"：先用系统另存为对话框选路径并命名，然后 stream 直写文件句柄，内存恒定，进度依然精确。',
+      good: '超大文件（GB 级）、想要原生"另存为"体验、想在下载过程中就看到磁盘上的文件在长大。',
+      bad: '只有 Chromium（Chrome/Edge）且需安全上下文（https / localhost）；必须在用户手势里同步弹窗（不能排队/延迟启动）；Firefox/Safari 不可用；用户在弹窗点取消即中止。',
+    },
+    chunked_range: {
+      label: 'Range 分片多连接',
+      short: 'Range x N',
+      progress: 'fine',
+      memory: 'ram',
+      crossOrigin: true,
+      extraHeaders: true,
+      rename: true,
+      resume: '理论可续（本脚本未实现）',
+      code: 'st_chunked_range',
+      available: () => GMAPI.hasXhr || typeof window.fetch === 'function',
+      why: '先用 Range 探测服务器是否支持 206，再切成 N 段并发拉取，最后按序拼成 Blob。对"单连接限速"的服务器能明显提速，进度是所有分片之和。',
+      good: '服务器支持 Accept-Ranges（对象存储、nginx、大部分静态站）、单线程被限速、文件 10 MB~1 GB、想压满带宽。',
+      bad: '不支持 Range 的服务器（返回 200）直接不可用；多连接会放大服务端负载，部分站点会因此 429/封 IP；结果仍在内存里拼装；签名 URL 若把 Range 纳入签名会 403。',
+    },
+    native: {
+      label: '原生 <a download> / 浏览器下载',
+      short: 'native',
+      progress: 'none',
+      memory: 'disk',
+      crossOrigin: false,
+      extraHeaders: false,
+      rename: '仅同源生效',
+      resume: '由浏览器决定',
+      code: 'st_native',
+      available: () => 'download' in document.createElement('a'),
+      why: '最朴素的一条路：把 URL 塞给浏览器下载管理器，零内存、零脚本参与。',
+      good: '同源直链、需要浏览器自带的断点续传/失败重试/分块下载、脚本被判"多余"时的兜底。',
+      bad: '完全没有进度回调（脚本不知道下了多少）；跨域时 download 属性被忽略，会直接跳转打开文件；不能加自定义请求头；必须在用户手势内触发。',
+    },
+  };
+
+  const FALLBACK_CHAIN = {
+    gm_download: ['gm_xhr_blob', 'fetch_blob', 'native'],
+    gm_xhr_blob: ['fetch_blob', 'gm_download'],
+    fetch_blob: ['gm_xhr_blob', 'gm_download'],
+    fetch_to_file: ['fetch_blob', 'gm_download'],
+    chunked_range: ['gm_xhr_blob', 'gm_download'],
+    native: ['gm_download', 'gm_xhr_blob'],
+  };
+
+  function strategyAvailable(key) {
+    const s = STRATEGIES[key];
+    if (!s) return false;
+    try { return !!s.available(); } catch (_) { return false; }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. 下载执行器：每个 runner 拿同一个 ctx，返回 Promise
+  //    ctx = { url, headers, task, signal, onProgress(loaded,total), onMeta({}), onAbort(fn), resolveName() }
+  // ---------------------------------------------------------------------------
+  /**
+   * fetch 的 CORS 凭据回退：公开 CDN 通常返回 `Access-Control-Allow-Origin: *`，
+   * 而 * 与 credentials:'include' 互斥（浏览器直接给 Failed to fetch）。
+   * 所以先带凭据请求，遇到网络/CORS 错误再用 omit 重试一次。
+   */
+  async function fetchAuto(url, init) {
+    const base = Object.assign({ cache: 'no-store' }, init || {});
+    try {
+      return await fetch(url, Object.assign({}, base, { credentials: 'include' }));
+    } catch (e) {
+      if (base.signal && base.signal.aborted) throw e;
+      if (/abort/i.test(String(e && e.name))) throw e;
+      return await fetch(url, Object.assign({}, base, { credentials: 'omit' }));
+    }
+  }
+
+  async function readStreamToBlob(resp, ctx) {
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      const ab = await resp.arrayBuffer();
+      ctx.onProgress(ab.byteLength, ab.byteLength);
+      return new Blob([ab]);
+    }
+    const reader = resp.body.getReader();
+    const parts = [];
+    let loaded = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      parts.push(value);
+      loaded += value.byteLength;
+      ctx.onProgress(loaded, ctx.task.total);
+    }
+    return new Blob(parts);
+  }
+
+  async function st_gm_download(ctx) {
+    if (!GMAPI.hasDownload) throw new Error('当前管理器不支持 GM_download，请换方案');
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (fn, v) => { if (!done) { done = true; fn(v); } };
+      let handle = null;
+      const details = {
+        url: ctx.url,
+        name: ctx.startName, // GM_download 的文件名只能在发起时确定
+        saveAs: false,
+        conflictAction: 'uniquify',
+        headers: ctx.headers || undefined,
+        onprogress: (p) => {
+          if (p && typeof p.loaded === 'number') ctx.onProgress(p.loaded, p.total > 0 ? p.total : 0);
+        },
+        onload: () => finish(resolve, { saved: true, note: '已交给下载管理器' }),
+        onerror: (e) => {
+          const why = (e && (e.error || e.details || e.message)) || 'unknown';
+          finish(reject, new Error('GM_download 失败：' + why));
+        },
+        ontimeout: () => finish(reject, new Error('GM_download 超时')),
+      };
+      try {
+        const ret = GMAPI.download(details);
+        if (ret && typeof ret.then === 'function') {
+          ret.catch(() => {});
+          handle = { abort: () => ret.then((r) => r && r.abort && r.abort(), () => {}) };
+        } else if (ret && typeof ret.abort === 'function') {
+          handle = ret;
+        }
+      } catch (e) {
+        finish(reject, e);
+      }
+      ctx.onAbort(() => { try { handle && handle.abort && handle.abort(); } catch (_) {} finish(reject, new Error('已中止')); });
+    });
+  }
+
+  async function st_gm_xhr_blob(ctx) {
+    if (!GMAPI.hasXhr) throw new Error('当前管理器不支持 GM_xmlhttpRequest');
+    const req = gmXhr({
+      url: ctx.url,
+      headers: ctx.headers || undefined,
+      responseType: 'arraybuffer',
+      onprogress: (e) => ctx.onProgress(e.loaded, e.total > 0 ? e.total : 0),
+    });
+    ctx.onAbort(() => req.abort());
+    const r = await req.promise;
+    if (r.status && r.status >= 400) throw new Error('HTTP ' + r.status);
+    const cd = getHeader(r.responseHeaders, 'content-disposition');
+    const ct = getHeader(r.responseHeaders, 'content-type') || 'application/octet-stream';
+    const buf = r.response;
+    if (!buf) throw new Error('响应体为空');
+    const size = buf.byteLength != null ? buf.byteLength : 0;
+    ctx.onMeta({ total: size, contentDisposition: cd, contentType: ct });
+    ctx.onProgress(size >= 0 ? Math.max(ctx.task.loaded, size) : ctx.task.loaded, size || 0);
+    saveBlobToDisk(new Blob([buf], { type: ct.split(';')[0] }), ctx.resolveName());
+    return { saved: true, note: 'Blob 已保存' };
+  }
+
+  async function st_fetch_blob(ctx) {
+    if (typeof fetch !== 'function') throw new Error('当前环境没有 fetch');
+    const resp = await fetchAuto(ctx.url, {
+      method: 'GET',
+      headers: ctx.headers || undefined,
+      signal: ctx.signal,
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
+    const len = Number(resp.headers.get('content-length') || 0);
+    const ct = resp.headers.get('content-type') || 'application/octet-stream';
+    ctx.onMeta({ total: len, contentDisposition: resp.headers.get('content-disposition'), contentType: ct });
+    const blob = await readStreamToBlob(resp, ctx);
+    const out = new Blob([blob], { type: ct.split(';')[0] });
+    ctx.onProgress(out.size, out.size);
+    saveBlobToDisk(out, ctx.resolveName());
+    return { saved: true, note: 'Blob 已保存' };
+  }
+
+  async function st_fetch_to_file(ctx) {
+    if (typeof window.showSaveFilePicker !== 'function') {
+      throw new Error('浏览器不支持 File System Access（需 Chromium + https/localhost）');
+    }
+    if (!ctx.handle) {
+      // 必须在用户手势窗口内弹出；排队/延迟启动时无法拿到授权
+      const pick = window.showSaveFilePicker({
+        suggestedName: ctx.resolveName(),
+        types: [filePickerType(ctx.resolveName())],
+      });
+      ctx.onAbort(() => {});
+      ctx.handle = await pick;
+    }
+    const resp = await fetchAuto(ctx.url, {
+      method: 'GET',
+      headers: ctx.headers || undefined,
+      signal: ctx.signal,
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
+    const len = Number(resp.headers.get('content-length') || 0);
+    ctx.onMeta({ total: len });
+
+    const writable = await ctx.handle.createWritable();
+    let loaded = 0;
+    try {
+      if (!resp.body || typeof resp.body.getReader !== 'function') {
+        const ab = await resp.arrayBuffer();
+        await writable.write(ab);
+        loaded = ab.byteLength;
+        ctx.onProgress(loaded, loaded);
+      } else {
+        const reader = resp.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          await writable.write(value);
+          loaded += value.byteLength;
+          ctx.onProgress(loaded, ctx.task.total);
+        }
+      }
+      await writable.close();
+    } catch (e) {
+      try { await writable.abort(); } catch (_) {}
+      throw e;
+    }
+    return { saved: true, note: '已流式写入 ' + (ctx.handle.name || '所选文件') };
+  }
+
+  function filePickerType(name) {
+    const { ext } = splitName(name);
+    if (!ext) return { description: '所有文件', accept: { 'application/octet-stream': [] } };
+    const mime = {
+      '.bin': 'application/octet-stream', '.zip': 'application/zip', '.pdf': 'application/pdf',
+      '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json',
+      '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4',
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+      '.webp': 'image/webp', '.apk': 'application/vnd.android.package-archive',
+    }[ext.toLowerCase()] || 'application/octet-stream';
+    return { description: ext.slice(1).toUpperCase() + ' 文件', accept: { [mime]: [ext] } };
+  }
+
+  async function st_chunked_range(ctx) {
+    const headers = Object.assign({}, ctx.headers || {});
+    // 1) 探测：能否 206 + 总大小
+    let total = ctx.task.total || 0;
+    let acceptRanges = false;
+    const useXhr = GMAPI.hasXhr;
+    try {
+      if (useXhr) {
+        const probe = gmXhr({ url: ctx.url, headers: Object.assign({}, headers, { Range: 'bytes=0-0' }), responseType: 'arraybuffer' });
+        ctx.onAbort(() => probe.abort());
+        const r = await probe.promise;
+        const cr = getHeader(r.responseHeaders, 'content-range');
+        acceptRanges = r.status === 206 && !!cr;
+        if (cr) {
+          const m = /\/(\d+)\s*$/.exec(cr);
+          if (m) total = Number(m[1]);
+        }
+        if (!total) {
+          const cl = getHeader(r.responseHeaders, 'content-length');
+          if (r.status === 200 && cl) total = Number(cl);
+        }
+      } else {
+        const r = await fetchAuto(ctx.url, { headers: Object.assign({}, headers, { Range: 'bytes=0-0' }) });
+        const cr = r.headers.get('content-range');
+        acceptRanges = r.status === 206 && !!cr;
+        if (cr) {
+          const m = /\/(\d+)\s*$/.exec(cr);
+          if (m) total = Number(m[1]);
+        } else if (!total) {
+          total = Number(r.headers.get('content-length') || 0);
+        }
+        try { await r.body && r.body.cancel && r.body.cancel(); } catch (_) {}
+      }
+    } catch (e) {
+      throw new Error('Range 探测失败：' + e.message);
+    }
+    if (!acceptRanges) throw new Error('服务器不支持 Range（无 206），请换方案');
+    if (!total || total <= 0) throw new Error('无法确定文件大小');
+    ctx.onMeta({ total });
+    if (total < 256 * KB) throw new Error('文件太小，分片无意义，请换方案');
+
+    const n = Math.max(1, Math.min(8, ctx.concurrency || 4));
+    const chunkSize = Math.ceil(total / n);
+    const parts = new Array(n);
+    const loadedPer = new Array(n).fill(0);
+    const sum = () => loadedPer.reduce((a, b) => a + b, 0);
+
+    const jobs = [];
+    for (let i = 0; i < n; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(total - 1, start + chunkSize - 1);
+      if (start > end) continue;
+      const h = Object.assign({}, headers, { Range: 'bytes=' + start + '-' + end });
+      const onProg = (ev) => {
+        loadedPer[i] = Math.min(chunkSize, ev.loaded || 0);
+        ctx.onProgress(Math.min(total, sum()), total);
+      };
+      if (useXhr) {
+        const req = gmXhr({ url: ctx.url, headers: h, responseType: 'arraybuffer', onprogress: onProg });
+        ctx.onAbort(() => req.abort());
+        jobs.push(
+          req.promise.then((r) => {
+            if (r.status !== 206 && r.status !== 200) throw new Error('分片 ' + i + ' HTTP ' + r.status);
+            parts[i] = new Uint8Array(r.response);
+            loadedPer[i] = parts[i].byteLength;
+            ctx.onProgress(Math.min(total, sum()), total);
+          })
+        );
+      } else {
+        jobs.push(
+          (async () => {
+            const r = await fetchAuto(ctx.url, { headers: h, signal: ctx.signal });
+            if (!r.ok && r.status !== 206) throw new Error('分片 ' + i + ' HTTP ' + r.status);
+            const buf = new Uint8Array(await r.arrayBuffer());
+            parts[i] = buf;
+            loadedPer[i] = buf.byteLength;
+            ctx.onProgress(Math.min(total, sum()), total);
+          })()
+        );
+      }
+    }
+    await Promise.all(jobs);
+    const blob = new Blob(parts.filter(Boolean));
+    ctx.onProgress(blob.size, Math.max(blob.size, total));
+    saveBlobToDisk(blob, ctx.resolveName());
+    return { saved: true, note: n + ' 路分片合并完成' };
+  }
+
+  async function st_native(ctx) {
+    if (!('download' in document.createElement('a'))) throw new Error('浏览器不支持 a[download]');
+    saveTextFallback(ctx.url, ctx.resolveName());
+    // 给浏览器 1.2s 交接时间，然后按"未知进度"结束
+    await new Promise((r) => setTimeout(r, 1200));
+    return { saved: true, note: '已交给浏览器下载管理器（无进度回调）' };
+  }
+
+  const RUNNERS = {
+    gm_download: st_gm_download,
+    gm_xhr_blob: st_gm_xhr_blob,
+    fetch_blob: st_fetch_blob,
+    fetch_to_file: st_fetch_to_file,
+    chunked_range: st_chunked_range,
+    native: st_native,
+  };
+
+  // ---------------------------------------------------------------------------
+  // 7. 任务模型
+  // ---------------------------------------------------------------------------
+  let taskSeq = 0;
+  const tasks = [];
+  const settings = {
+    strategy: 'gm_download',
+    template: '{name}{ext}',
+    concurrency: 4,
+    altClick: true,
+    autoFallback: true,
+    headers: '',
+  };
+
+  function createTask(opts) {
+    const url = String(opts.url || '').trim();
+    if (!url) throw new Error('缺少 URL');
+    const strategy = STRATEGIES[opts.strategy] ? opts.strategy : settings.strategy;
+    const orig = sanitizeName(
+      opts.name || parseContentDisposition(opts.contentDisposition) || basenameFromUrl(url),
+      'download'
+    );
+    const name = opts.name
+      ? sanitizeName(opts.name, 'download')
+      : applyTemplate(opts.template != null ? opts.template : settings.template, {
+          url, orig, strategy, index: opts.index, totalItems: opts.totalItems,
+        });
+    const t = {
+      id: ++taskSeq,
+      url,
+      strategy,
+      template: opts.template != null ? opts.template : settings.template,
+      origName: orig,
+      name,
+      startName: name,
+      status: 'queued',
+      loaded: 0,
+      total: opts.total || 0,
+      speed: 0,
+      eta: null,
+      error: null,
+      note: '',
+      createdAt: Date.now(),
+      startedAt: 0,
+      endedAt: 0,
+      _lastB: 0,
+      _lastT: 0,
+      _aborts: [],
+      _ctrl: typeof AbortController === 'function' ? new AbortController() : null,
+      handle: null,
+    };
+    t.done = new Promise((resolve) => { t._resolve = resolve; });
+    tasks.push(t);
+    renderTasks();
+    return t;
+  }
+
+  function taskView(t) {
+    return {
+      id: t.id, url: t.url, name: t.name, strategy: t.strategy, status: t.status,
+      loaded: t.loaded, total: t.total, speed: Math.round(t.speed || 0),
+      eta: t.eta == null ? null : Math.round(t.eta), error: t.error, note: t.note,
+      percent: pct(t.loaded, t.total),
+    };
+  }
+
+  function queue() {
+    const running = tasks.filter((t) => t.status === 'running').length;
+    const limit = 3;
+    if (running >= limit) return;
+    for (const t of tasks) {
+      if (t.status === 'queued') {
+        startTask(t, false);
+        return;
+      }
+    }
+  }
+
+  async function startTask(t, inGesture) {
+    if (t.status === 'running') return;
+    const strategy = t.strategy;
+    const runner = RUNNERS[strategy];
+    const finishQueued = (r) => {
+      t.status = t.status === 'aborted' ? 'aborted' : 'error';
+      t._resolve(r);
+    };
+    if (!runner) {
+      fail(t, '未知下载方案：' + strategy);
+      return finishQueued({ ok: false, error: t.error, task: taskView(t) });
+    }
+    if (!strategyAvailable(strategy)) {
+      fail(t, STRATEGIES[strategy].label + ' 在当前浏览器/管理器不可用');
+      return finishQueued({ ok: false, error: t.error, task: taskView(t) });
+    }
+    if (STRATEGIES[strategy].needsGesture && !inGesture) {
+      fail(t, STRATEGIES[strategy].label + ' 需要用户手势窗口内立即启动（请在页面里直接点「添加并下载」，不要排队或脚本触发）');
+      return finishQueued({ ok: false, error: t.error, task: taskView(t) });
+    }
+
+    t.status = 'running';
+    t.error = null;
+    t.note = '';
+    t.loaded = 0;
+    t.total = t.total || 0;
+    t.speed = 0;
+    t.eta = null;
+    t.startedAt = Date.now();
+    t.endedAt = 0;
+    t._lastB = 0;
+    t._lastT = performance.now();
+    t._aborts = [];
+    t._ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    renderTasks();
+
+    const ctx = {
+      url: t.url,
+      headers: parseHeaders(settings.headers),
+      task: t,
+      strategy,
+      concurrency: Number(settings.concurrency) || 4,
+      startName: t.startName,
+      signal: t._ctrl ? t._ctrl.signal : undefined,
+      handle: t.handle,
+      onAbort(fn) { t._aborts.push(fn); },
+      onProgress(loaded, total) {
+        if (typeof loaded === 'number' && loaded >= 0) t.loaded = loaded;
+        if (total && total > 0) t.total = total;
+        // GM_download 的 loaded 可能超过 total（重定向/压缩），保持百分比封顶
+        if (t.total && t.loaded > t.total * 1.0001 && strategy !== 'gm_download') t.loaded = Math.min(t.loaded, t.total);
+        schedulePaint(t);
+      },
+      onMeta(meta) {
+        if (!meta) return;
+        if (meta.total && meta.total > 0) t.total = meta.total;
+        if (meta.contentDisposition && !t._userNamed) {
+          const cdName = parseContentDisposition(meta.contentDisposition);
+          if (cdName) {
+            // 用户没手动改过名字时，采用服务器给的文件名
+            t.origName = cdName;
+            if (!t.customName) t.name = applyTemplate(t.template, { url: t.url, orig: cdName, strategy, index: t.id, totalItems: tasks.length });
+            t.startName = t.name;
+          }
+        }
+        renderTasks();
+      },
+      resolveName() {
+        return sanitizeName(t.name, 'download');
+      },
+    };
+
+    try {
+      let res = await runner(ctx);
+      if (!res || !res.saved) throw new Error('下载未完成');
+      t.status = 'done';
+      t.note = res.note || '';
+      t.endedAt = Date.now();
+      if (!t.total) t.total = t.loaded;
+      t.loaded = Math.max(t.loaded, t.total || 0);
+      t.speed = 0;
+      t.eta = 0;
+      notify(t, true);
+      paintTask(t);
+      queue();
+      t._resolve({ ok: true, task: taskView(t) });
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      if (/已中止|aborted|AbortError/.test(msg)) {
+        t.status = 'aborted';
+        t.error = '已中止';
+        t._resolve({ ok: false, aborted: true, error: t.error });
+        paintTask(t);
+        queue();
+      } else if (settings.autoFallback && tryFallback(t, msg)) {
+        // tryFallback 已经接替后续流程
+      } else {
+        fail(t, msg);
+        t._resolve({ ok: false, error: msg, task: taskView(t) });
+        queue();
+      }
+    }
+  }
+
+  function fail(t, msg) {
+    t.status = 'error';
+    t.error = msg;
+    t.endedAt = Date.now();
+    t.speed = 0;
+    renderTasks();
+    notify(t, false);
+  }
+
+  /** 失败后按回退链换方案重试（最多 2 跳；跳过依赖用户手势的方案） */
+  function tryFallback(t, msg) {
+    t._fallbacks = t._fallbacks || 0;
+    if (t._fallbacks >= 2) return false;
+    const chain = FALLBACK_CHAIN[t.strategy] || [];
+    const next = chain.find((s) => strategyAvailable(s) && s !== t.strategy && !STRATEGIES[s].needsGesture);
+    if (!next) return false;
+    t._fallbacks++;
+    t.status = 'queued';
+    t.error = null;
+    t.note = '方案 ' + STRATEGIES[t.strategy].short + ' 失败（' + msg + '），自动切换 ' + STRATEGIES[next].short;
+    t.strategy = next;
+    setTimeout(() => startTask(t, false), 0);
+    renderTasks();
+    return true;
+  }
+
+  function abortTask(t) {
+    if (t.status !== 'running' && t.status !== 'queued') return;
+    const isQueued = t.status === 'queued';
+    t.status = 'aborted';
+    t.error = '已中止';
+    if (isQueued) {
+      paintTask(t);
+      t._resolve({ ok: false, aborted: true, error: '已中止', task: taskView(t) });
+      return;
+    }
+    try { t._ctrl && t._ctrl.abort(); } catch (_) {}
+    for (const fn of t._aborts) { try { fn(); } catch (_) {} }
+    t._aborts = [];
+    paintTask(t);
+    t._resolve({ ok: false, aborted: true, error: '已中止', task: taskView(t) });
+    queue();
+  }
+
+  function parseHeaders(raw) {
+    const out = {};
+    if (!raw) return undefined;
+    for (const line of String(raw).split(/\r?\n/)) {
+      const i = line.indexOf(':');
+      if (i > 0) {
+        const k = line.slice(0, i).trim();
+        const v = line.slice(i + 1).trim();
+        if (k) out[k] = v;
+      }
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+
+  function notify(t, ok) {
+    if (!GMAPI.notification) return;
+    try {
+      GMAPI.notification({
+        title: ok ? '下载完成' : '下载失败',
+        text: t.name + (ok ? (t.total ? ' · ' + fmtBytes(t.total) : '') : ' · ' + (t.error || '')),
+        timeout: 4000,
+      });
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. 进度节流绘制
+  // ---------------------------------------------------------------------------
+  let paintScheduled = false;
+  const pendingPaint = new Set();
+  function schedulePaint(t) {
+    pendingPaint.add(t);
+    if (paintScheduled) return;
+    paintScheduled = true;
+    (window.requestAnimationFrame || ((f) => setTimeout(f, 60)))(() => {
+      paintScheduled = false;
+      for (const task of pendingPaint) paintTask(task);
+      pendingPaint.clear();
+      updateSummary();
+    });
+  }
+
+  // 速度 / ETA 采样（与绘制解耦，避免事件稀疏时数字抖动）
+  setInterval(() => {
+    const now = performance.now();
+    let dirty = false;
+    for (const t of tasks) {
+      if (t.status !== 'running') continue;
+      const dt = (now - t._lastT) / 1000;
+      if (dt < 0.4) continue;
+      const inst = Math.max(0, (t.loaded - t._lastB) / dt);
+      t.speed = t.speed ? t.speed * 0.65 + inst * 0.35 : inst;
+      t._lastB = t.loaded;
+      t._lastT = now;
+      t.eta = t.total > 0 && t.speed > 512 ? Math.max(0, (t.total - t.loaded) / t.speed) : null;
+      dirty = true;
+      paintTask(t);
+    }
+    if (dirty) updateSummary();
+  }, 400);
+
+  // ---------------------------------------------------------------------------
+  // 9. UI（Shadow DOM，避免站点 CSS 污染；样式用 adoptedStyleSheets 绕开部分 CSP）
+  // ---------------------------------------------------------------------------
+  let ui = null;
+
+  const CSS = `
+  :host { all: initial; }
+  * { box-sizing: border-box; }
+  .launcher {
+    position: fixed; right: 18px; bottom: 18px; z-index: 2147483001;
+    width: 44px; height: 44px; border-radius: 50%; border: none; cursor: pointer;
+    background: linear-gradient(145deg,#2b7cff,#1b56d6); color: #fff; font-size: 20px;
+    box-shadow: 0 6px 18px rgba(0,0,0,.28); display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", sans-serif;
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  .launcher:hover { transform: translateY(-2px) scale(1.05); }
+  .launcher .badge {
+    position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 4px;
+    border-radius: 9px; background: #ff4d4f; color: #fff; font-size: 11px; line-height: 18px;
+    font-weight: 600; display: none;
+  }
+  .launcher.has-active .badge { display: block; }
+  .panel {
+    position: fixed; right: 18px; bottom: 74px; z-index: 2147483000;
+    width: 480px; max-width: calc(100vw - 36px); max-height: min(78vh, 720px);
+    display: none; flex-direction: column; overflow: hidden;
+    background: #fff; color: #1f2329; border-radius: 14px;
+    box-shadow: 0 18px 48px rgba(0,0,0,.28), 0 0 0 1px rgba(0,0,0,.06);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .panel.open { display: flex; }
+  @media (prefers-color-scheme: dark) {
+    .panel { background: #22252b; color: #e6e8eb; box-shadow: 0 18px 48px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); }
+    .row-task { background: #2a2e35; }
+    .input, .textarea, .select { background: #1b1e23 !important; color: #e6e8eb !important; border-color: #3a3f48 !important; }
+    .hint, .desc { color: #9aa1ad !important; }
+    .btn { background: #32373f !important; color: #e6e8eb !important; }
+    .btn:hover { background: #3c424b !important; }
+  }
+  .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; border-bottom: 1px solid rgba(128,128,128,.22); }
+  .head h1 { font-size: 14px; font-weight: 650; margin: 0; flex: 1; }
+  .head .ver { font-size: 11px; opacity: .55; font-weight: 400; }
+  .body { padding: 12px 14px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #6b7280; }
+  .input, .textarea, .select {
+    width: 100%; border: 1px solid #d5d8dd; border-radius: 8px; padding: 6px 8px;
+    font: inherit; font-size: 12px; background: #fff; color: inherit; outline: none;
+  }
+  .input:focus, .textarea:focus, .select:focus { border-color: #2b7cff; box-shadow: 0 0 0 3px rgba(43,124,255,.16); }
+  .textarea { min-height: 54px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid transparent; background: #f2f4f7; color: #1f2329; border-radius: 8px;
+    padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
+  }
+  .btn:hover { background: #e8ebf0; }
+  .btn.primary { background: #2b7cff; color: #fff; }
+  .btn.primary:hover { background: #1f6ae6; }
+  .btn.ghost { background: transparent; border-color: rgba(128,128,128,.35); }
+  .btn.tiny { padding: 2px 7px; font-size: 11px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .hint { font-size: 11px; color: #6b7280; }
+  .tasks { display: flex; flex-direction: column; gap: 8px; }
+  .empty { padding: 18px 8px; text-align: center; color: #9aa1ad; font-size: 12px; }
+  .row-task { border: 1px solid rgba(128,128,128,.2); border-radius: 10px; padding: 8px 10px; background: #fafbfc; }
+  .task-top { display: flex; gap: 6px; align-items: center; }
+  .task-name { flex: 1; min-width: 0; }
+  .task-name .input { padding: 4px 6px; font-size: 12px; }
+  .tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: #e8efff; color: #1b56d6; white-space: nowrap; }
+  .tag.done { background: #e6f7ed; color: #14833b; }
+  .tag.error { background: #ffecec; color: #c62828; }
+  .tag.aborted { background: #f1f2f4; color: #6b7280; }
+  .tag.running { background: #e8efff; color: #1b56d6; }
+  .tag.queued { background: #f1f2f4; color: #6b7280; }
+  .bar { height: 6px; border-radius: 4px; background: rgba(128,128,128,.22); overflow: hidden; margin: 7px 0 5px; position: relative; }
+  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg,#2b7cff,#4d9bff); transition: width .18s linear; }
+  .bar.indet > i { width: 35% !important; animation: indet 1.1s ease-in-out infinite; }
+  @keyframes indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  .bar.err > i { background: #ff7875; }
+  .stat { display: flex; gap: 10px; align-items: baseline; font-variant-numeric: tabular-nums; font-size: 11.5px; flex-wrap: wrap; }
+  .stat b { font-weight: 650; font-size: 12.5px; }
+  .stat .sep { opacity: .35; }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .task-actions { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+  .msg { font-size: 11px; margin-top: 5px; color: #c62828; word-break: break-word; }
+  .msg.ok { color: #14833b; }
+  details.help { border-top: 1px dashed rgba(128,128,128,.3); padding-top: 8px; }
+  details.help summary { cursor: pointer; font-size: 12px; color: #2b7cff; }
+  details.help .desc { font-size: 11.5px; color: #4b5563; margin: 6px 0 0; }
+  details.help .item { margin: 8px 0 0; padding-left: 8px; border-left: 2px solid rgba(43,124,255,.35); }
+  details.help .item h4 { margin: 0 0 2px; font-size: 11.5px; }
+  details.help .item p { margin: 2px 0; }
+  .bad { color: #c62828; }
+  .good { color: #14833b; }
+  .foot { display: flex; gap: 8px; align-items: center; padding: 8px 14px; border-top: 1px solid rgba(128,128,128,.22); }
+  .foot .summary { flex: 1; font-size: 11px; color: #6b7280; font-variant-numeric: tabular-nums; }
+  .dragover { outline: 2px dashed #2b7cff; outline-offset: -6px; }
+  `;
+
+  function el(tag, props, children) {
+    const n = document.createElement(tag);
+    if (props) {
+      for (const k in props) {
+        const v = props[k];
+        if (k === 'class') n.className = v;
+        else if (k === 'style') n.style.cssText = v;
+        else if (k === 'text') n.textContent = v;
+        else if (k === 'html') n.innerHTML = v;
+        else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (v != null) n.setAttribute(k, v);
+      }
+    }
+    if (children) for (const c of [].concat(children)) { if (c) n.appendChild(c); }
+    return n;
+  }
+
+  function buildUI() {
+    const host = document.createElement('div');
+    host.id = 'msdl-host';
+    host.style.cssText = 'all: initial;';
+    (document.documentElement || document.body).appendChild(host);
+    const root = host.attachShadow({ mode: 'open' });
+
+    // 优先 constructable stylesheet：不受 style-src CSP 限制
+    let styled = false;
+    try {
+      if ('adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function') {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(CSS);
+        root.adoptedStyleSheets = [sheet];
+        styled = true;
+      }
+    } catch (_) {}
+    if (!styled) root.appendChild(el('style', { text: CSS }));
+
+    const launcher = el('button', { class: 'launcher', title: '多方案下载器 (Alt+点击链接可直接下载)', text: '⤓' }, [
+      el('span', { class: 'badge', text: '0' }),
+    ]);
+    const badge = launcher.querySelector('.badge');
+
+    const strategySelect = el('select', { class: 'select', title: '下载方案' });
+    for (const k of Object.keys(STRATEGIES)) {
+      const s = STRATEGIES[k];
+      const opt = el('option', { value: k, text: s.label });
+      if (!strategyAvailable(k)) {
+        opt.disabled = true;
+        opt.textContent = s.label + '（不可用）';
+      }
+      strategySelect.appendChild(opt);
+    }
+    const tplInput = el('input', { class: 'input mono', type: 'text', placeholder: '{name}{ext}' });
+    const concurrencySelect = el('select', { class: 'select' });
+    for (const n of [1, 2, 3, 4, 6, 8]) concurrencySelect.appendChild(el('option', { value: String(n), text: n + ' 路' }));
+    const headerInput = el('input', { class: 'input mono', type: 'text', placeholder: 'X-Token: abc（可选，每行一个）' });
+    const urlArea = el('textarea', { class: 'textarea', placeholder: '粘贴直链，一行一个；也支持拖拽链接/图片/视频到面板' });
+    const altClickBox = el('input', { type: 'checkbox' });
+    const autoFallbackBox = el('input', { type: 'checkbox' });
+
+    const addBtn = el('button', { class: 'btn primary', text: '添加并下载' });
+    const scanBtn = el('button', { class: 'btn', text: '扫页面媒体', title: '把当前页面的链接/图片/音视频地址填入上面的输入框' });
+    const pasteBtn = el('button', { class: 'btn', text: '从剪贴板' });
+    const clearBtn = el('button', { class: 'btn ghost', text: '清空已完成' });
+
+    const tasksBox = el('div', { class: 'tasks' });
+    const summary = el('div', { class: 'summary', text: '' });
+
+    const help = el('details', { class: 'help' }, [
+      el('summary', { text: '各方案适用 / 不适用场景（点击展开）' }),
+      el(
+        'div',
+        {},
+        Object.keys(STRATEGIES).map((k) => {
+          const s = STRATEGIES[k];
+          return el('div', { class: 'item' }, [
+            el('h4', { text: s.label }),
+            el('p', { class: 'desc' }, [el('span', { class: 'good', text: '✔ 适用：' }), document.createTextNode(s.good)]),
+            el('p', { class: 'desc' }, [el('span', { class: 'bad', text: '✘ 不适用：' }), document.createTextNode(s.bad)]),
+          ]);
+        })
+      ),
+    ]);
+
+    const panel = el('div', { class: 'panel' }, [
+      el('div', { class: 'head' }, [
+        el('h1', {}, [document.createTextNode('多方案下载器 '), el('span', { class: 'ver', text: 'v' + VERSION + ' · ' + managerName })]),
+        el('button', { class: 'btn tiny ghost', text: '✕', onclick: () => togglePanel(false) }),
+      ]),
+      el('div', { class: 'body' }, [
+        el('div', { class: 'grid' }, [
+          el('label', { class: 'field' }, [document.createTextNode('下载方案'), strategySelect]),
+          el('label', { class: 'field' }, [document.createTextNode('文件名模板'), tplInput]),
+          el('label', { class: 'field' }, [document.createTextNode('分片连接数（Range 方案）'), concurrencySelect]),
+          el('label', { class: 'field' }, [document.createTextNode('额外请求头')]), headerInput],
+        ),
+        el('div', { class: 'row' }, [
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer' }, [altClickBox, document.createTextNode('Alt+点击链接/媒体接管下载')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer' }, [autoFallbackBox, document.createTextNode('失败自动换方案')]),
+        ]),
+        urlArea,
+        el('div', { class: 'row' }, [addBtn, scanBtn, pasteBtn, el('span', { class: 'hint', text: '模板变量：{name} {ext} {orig} {host} {date} {time} {index}' })]),
+        tasksBox,
+        help,
+      ]),
+      el('div', { class: 'foot' }, [summary, clearBtn]),
+    ]);
+
+    root.appendChild(launcher);
+    root.appendChild(panel);
+
+    ui = {
+      host, root, panel, launcher, badge, tasksBox, summary,
+      strategySelect, tplInput, concurrencySelect, headerInput, urlArea,
+      altClickBox, autoFallbackBox,
+    };
+
+    // ---- 事件绑定 ----
+    launcher.addEventListener('click', () => togglePanel());
+    strategySelect.addEventListener('change', () => {
+      settings.strategy = strategySelect.value;
+      kvSet('strategy', settings.strategy);
+    });
+    tplInput.addEventListener('change', () => {
+      settings.template = tplInput.value || '{name}{ext}';
+      kvSet('template', settings.template);
+    });
+    concurrencySelect.addEventListener('change', () => {
+      settings.concurrency = Number(concurrencySelect.value) || 4;
+      kvSet('concurrency', settings.concurrency);
+    });
+    headerInput.addEventListener('change', () => {
+      settings.headers = headerInput.value;
+      kvSet('headers', settings.headers);
+    });
+    altClickBox.addEventListener('change', () => {
+      settings.altClick = altClickBox.checked;
+      kvSet('altClick', settings.altClick);
+    });
+    autoFallbackBox.addEventListener('change', () => {
+      settings.autoFallback = autoFallbackBox.checked;
+      kvSet('autoFallback', settings.autoFallback);
+    });
+
+    addBtn.addEventListener('click', () => {
+      const urls = urlArea.value.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+      if (!urls.length) { urlArea.focus(); return; }
+      addUrls(urls, 'gesture');
+      urlArea.value = '';
+    });
+    urlArea.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') addBtn.click();
+    });
+    pasteBtn.addEventListener('click', async () => {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) urlArea.value = urlArea.value ? urlArea.value + '\n' + txt : txt;
+      } catch (e) {
+        urlArea.focus();
+        toast('浏览器拒绝了剪贴板读取，请手动粘贴');
+      }
+    });
+    scanBtn.addEventListener('click', () => {
+      const found = collectMediaUrls();
+      if (!found.length) { toast('未发现可下载的链接/媒体'); return; }
+      urlArea.value = found.join('\n');
+      toast('发现 ' + found.length + ' 个候选地址');
+    });
+    clearBtn.addEventListener('click', () => {
+      for (let i = tasks.length - 1; i >= 0; i--) {
+        const t = tasks[i];
+        if (t.status === 'done' || t.status === 'error' || t.status === 'aborted') tasks.splice(i, 1);
+      }
+      renderTasks();
+    });
+
+    panel.addEventListener('dragover', (e) => { e.preventDefault(); panel.classList.add('dragover'); });
+    panel.addEventListener('dragleave', () => panel.classList.remove('dragover'));
+    panel.addEventListener('drop', (e) => {
+      e.preventDefault();
+      panel.classList.remove('dragover');
+      const dt = e.dataTransfer;
+      if (!dt) return;
+      const urls = [];
+      const uri = dt.getData('text/uri-list') || dt.getData('text/plain');
+      if (uri) urls.push(...uri.split(/\s+/));
+      if (dt.files && dt.files.length) {
+        for (const f of dt.files) urls.push(f.name);
+      }
+      const clean = urls.map((s) => s.trim()).filter((s) => /^(https?:|blob:|data:)/i.test(s));
+      if (!clean.length) return;
+      urlArea.value = clean.join('\n');
+      addUrls(clean, 'gesture');
+    });
+
+    // Alt+点击接管
+    document.addEventListener(
+      'click',
+      (e) => {
+        if (!settings.altClick || !e.altKey || e.button !== 0) return;
+        const url = mediaUrlFromEvent(e);
+        if (!url) return;
+        e.preventDefault();
+        e.stopPropagation();
+        addUrls([url], 'gesture', e.target && e.target.alt ? { name: e.target.alt } : undefined);
+      },
+      true
+    );
+
+    togglePanel(false);
+    applySettingsToUI();
+  }
+
+  function applySettingsToUI() {
+    if (!ui) return;
+    ui.strategySelect.value = settings.strategy;
+    if (!ui.strategySelect.value) {
+      settings.strategy = 'gm_download';
+      ui.strategySelect.value = 'gm_download';
+    }
+    ui.tplInput.value = settings.template;
+    ui.concurrencySelect.value = String(settings.concurrency);
+    ui.headerInput.value = settings.headers || '';
+    ui.altClickBox.checked = !!settings.altClick;
+    ui.autoFallbackBox.checked = !!settings.autoFallback;
+  }
+
+  function togglePanel(force) {
+    if (!ui) return;
+    const open = force == null ? !ui.panel.classList.contains('open') : !!force;
+    ui.panel.classList.toggle('open', open);
+    if (open) {
+      renderTasks();
+      updateSummary();
+      setTimeout(() => ui.urlArea.focus(), 30);
+    }
+  }
+
+  function toast(text) {
+    if (!ui) return;
+    const t = el('div', {
+      style:
+        'position:fixed;right:18px;bottom:130px;z-index:2147483002;background:#1f2329;color:#fff;padding:8px 12px;border-radius:8px;font:12px system-ui;box-shadow:0 8px 24px rgba(0,0,0,.3);opacity:.96',
+      text,
+    });
+    ui.root.appendChild(t);
+    setTimeout(() => t.remove(), 2200);
+  }
+
+  function mediaUrlFromEvent(e) {
+    let n = e.target;
+    while (n && n.nodeType === 1) {
+      if (n.tagName === 'A' && n.href) return n.href;
+      if (n.tagName === 'IMG' && n.currentSrc) return n.currentSrc;
+      if ((n.tagName === 'VIDEO' || n.tagName === 'AUDIO') && (n.currentSrc || n.src)) return n.currentSrc || n.src;
+      if (n.tagName === 'SOURCE' && n.src) return n.src;
+      n = n.parentElement;
+    }
+    return null;
+  }
+
+  const MEDIA_EXT = /\.(zip|rar|7z|tar|gz|bz2|xz|tgz|pdf|epub|mobi|azw3?|djvu|docx?|xlsx?|pptx?|csv|tsv|txt|md|json|xml|ya?ml|apk|ipa|exe|msi|dmg|iso|img|bin|jar|crx|mp4|mkv|avi|mov|flv|webm|ts|m3u8|mp3|flac|wav|m4a|aac|ogg|opus|wma|jpg|jpeg|png|gif|webp|avif|bmp|svg|tiff?|psd|ai|sketch|fig|torrent)$/i;
+
+  function collectMediaUrls() {
+    const out = new Set();
+    const push = (u) => {
+      if (!u) return;
+      try { u = new URL(u, location.href).href; } catch (_) { return; }
+      if (!/^(https?:|blob:|data:)/i.test(u)) return;
+      if (u.startsWith('data:') && u.length > 2000) return;
+      out.add(u);
+    };
+    for (const a of document.querySelectorAll('a[href]')) {
+      const href = a.getAttribute('href') || '';
+      if (MEDIA_EXT.test(href.split('?')[0]) || a.hasAttribute('download')) push(a.href);
+    }
+    for (const n of document.querySelectorAll('video[src],audio[src],source[src],img[src]')) push(n.currentSrc || n.src);
+    return [...out].slice(0, 200);
+  }
+
+  // ---- 任务渲染 -------------------------------------------------------------
+  function renderTasks() {
+    if (!ui) return;
+    const box = ui.tasksBox;
+    box.textContent = '';
+    if (!tasks.length) {
+      box.appendChild(el('div', { class: 'empty', text: '还没有任务。粘贴直链后点"添加并下载"，或 Alt+点击页面上的链接。' }));
+      updateSummary();
+      return;
+    }
+    for (const t of tasks) box.appendChild(taskRow(t));
+    updateSummary();
+  }
+
+  function taskRow(t) {
+    const nameInput = el('input', { class: 'input', type: 'text', value: t.name, title: '文件名（可改，缓冲类方案会在保存时使用最新名字）' });
+    nameInput.addEventListener('input', () => {
+      t.name = nameInput.value;
+      t.customName = true;
+      t._userNamed = true;
+    });
+    nameInput.addEventListener('blur', () => {
+      t.name = nameInput.value = sanitizeName(nameInput.value, t.origName);
+    });
+    const tag = el('span', { class: 'tag' + (t.status === 'running' ? ' running' : '') });
+    const bar = el('div', { class: 'bar' }, [el('i')]);
+    const stat = el('div', { class: 'stat' });
+    const msg = el('div', { class: 'msg' });
+    const actions = el('div', { class: 'task-actions' });
+
+    const row = el('div', { class: 'row-task' }, [
+      el('div', { class: 'task-top' }, [nameInput, tag]),
+      bar,
+      stat,
+      msg,
+      actions,
+    ]);
+    t._el = { row, nameInput, tag, bar, barFill: bar.querySelector('i'), stat, msg, actions };
+    paintTask(t, true);
+    return row;
+  }
+
+  const STATUS_TEXT = { queued: '排队中', running: '下载中', done: '已完成', error: '失败', aborted: '已中止' };
+
+  function paintTask(t, rebuildActions) {
+    const e = t._el;
+    if (!e) return;
+    const p = pct(t.loaded, t.total);
+    e.tag.className = 'tag ' + t.status;
+    e.tag.textContent = STATUS_TEXT[t.status] || t.status;
+    if (document.activeElement !== e.nameInput && e.nameInput.value !== t.name) e.nameInput.value = t.name;
+
+    // 进度条
+    e.bar.className = 'bar' + (t.status === 'error' ? ' err' : '') + (p == null && t.status === 'running' ? ' indet' : '');
+    if (p != null) e.barFill.style.width = p.toFixed(2) + '%';
+    else if (t.status === 'done') e.barFill.style.width = '100%';
+    else e.barFill.style.width = '0%';
+
+    // 统计行：百分比 (已下载/总共) · 速度 · ETA
+    const parts = [];
+    parts.push(el('b', { text: p == null ? (t.status === 'running' ? '…' : '—') : p.toFixed(1) + '%' }));
+    parts.push(el('span', { class: 'mono', text: fmtBytes(t.loaded) + ' / ' + (t.total ? fmtBytes(t.total) : '未知') }));
+    if (t.status === 'running') {
+      parts.push(el('span', { class: 'sep', text: '·' }));
+      parts.push(el('span', { class: 'mono', text: fmtSpeed(t.speed) }));
+      parts.push(el('span', { class: 'sep', text: '·' }));
+      parts.push(el('span', { class: 'mono', text: 'ETA ' + fmtEta(t.eta) }));
+    } else if (t.status === 'done' && t.startedAt && t.endedAt) {
+      const dur = (t.endedAt - t.startedAt) / 1000;
+      parts.push(el('span', { class: 'sep', text: '·' }));
+      parts.push(el('span', { class: 'mono', text: '用时 ' + fmtEta(dur) + (t.total ? ' · 均速 ' + fmtSpeed(t.total / Math.max(dur, 0.001)) : '') }));
+    }
+    e.stat.textContent = '';
+    for (const x of parts) e.stat.appendChild(x);
+
+    // 提示/错误
+    inBlock:
+    {
+      if (t.status === 'error') {
+        e.msg.className = 'msg';
+        e.msg.textContent = (t.error || '失败') + (t.total > LARGE_FILE && STRATEGIES[t.strategy] && STRATEGIES[t.strategy].memory === 'ram' ? '（文件较大，建议改用 GM_download）' : '');
+        break inBlock;
+      }
+      if (t.status === 'done' && t.note) {
+        e.msg.className = 'msg ok';
+        e.msg.textContent = t.note;
+        break inBlock;
+      }
+      if (t.note) {
+        e.msg.className = 'msg';
+        e.msg.textContent = t.note;
+        break inBlock;
+      }
+      if (t.total > LARGE_FILE && STRATEGIES[t.strategy] && STRATEGIES[t.strategy].memory === 'ram' && t.status === 'running') {
+        e.msg.className = 'msg';
+        e.msg.textContent = '提示：' + STRATEGIES[t.strategy].short + ' 会把整个文件装进内存，大文件建议用 GM_download';
+        break inBlock;
+      }
+      e.msg.textContent = '';
+    }
+
+    // 动作按钮
+    if (rebuildActions || e.actions.dataset.key !== t.status + '|' + t.strategy + '|' + t.id) {
+      e.actions.dataset.key = t.status + '|' + t.strategy + '|' + t.id;
+      e.actions.textContent = '';
+      const btn = (text, fn, cls) => el('button', { class: 'btn tiny' + (cls ? ' ' + cls : ''), text, onclick: fn });
+      e.actions.appendChild(btn(STRATEGIES[t.strategy] ? STRATEGIES[t.strategy].short : t.strategy, () => {}, 'ghost'));
+      if (t.status === 'running' || t.status === 'queued') {
+        e.actions.appendChild(btn('中止', () => abortTask(t)));
+      } else {
+        e.actions.appendChild(btn('重试', () => {
+          t.status = 'queued';
+          t.loaded = 0;
+          t.error = null;
+          t._fallbacks = 0;
+          renderTasks();
+          startTask(t, 'gesture');
+        }));
+        e.actions.appendChild(btn('换方案重试', () => { pickStrategyFor(t); }));
+      }
+      e.actions.appendChild(btn('复制 URL', () => {
+        navigator.clipboard && navigator.clipboard.writeText(t.url).catch(() => {});
+        toast('已复制：' + t.url.slice(0, 60));
+      }));
+    }
+  }
+
+  function pickStrategyFor(t) {
+    if (!ui) return;
+    const box = el('div', { class: 'row', style: 'gap:4px;margin-top:4px;flex-wrap:wrap' });
+    for (const k of Object.keys(STRATEGIES)) {
+      if (!strategyAvailable(k)) continue;
+      box.appendChild(
+        el('button', {
+          class: 'btn tiny' + (k === t.strategy ? ' primary' : ''),
+          text: STRATEGIES[k].short,
+          onclick: () => {
+            t.strategy = k;
+            t.status = 'queued';
+            t.loaded = 0;
+            t.total = 0;
+            t.error = null;
+            t.note = '';
+            t._fallbacks = 2; // 手动选择后不再自动回退
+            renderTasks();
+            startTask(t, 'gesture');
+          },
+        })
+      );
+    }
+    t._el.actions.appendChild(box);
+  }
+
+  function updateSummary() {
+    if (!ui) return;
+    const running = tasks.filter((t) => t.status === 'running');
+    const done = tasks.filter((t) => t.status === 'done');
+    const failed = tasks.filter((t) => t.status === 'error');
+    const totalBytes = done.reduce((a, t) => a + (t.total || 0), 0);
+    const speed = running.reduce((a, t) => a + (t.speed || 0), 0);
+    if (ui.badge) {
+      const n = running.length;
+      ui.launcher.classList.toggle('has-active', n > 0);
+      ui.badge.textContent = String(n);
+    }
+    ui.summary.textContent = tasks.length
+      ? '共 ' + tasks.length + ' 个 · 进行中 ' + running.length + ' · 完成 ' + done.length + (failed.length ? ' · 失败 ' + failed.length : '') +
+        (totalBytes ? ' · 已保存 ' + fmtBytes(totalBytes) : '') +
+        (speed > 0 ? ' · 合计 ' + fmtSpeed(speed) : '')
+      : '';
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. 对外下载入口
+  // ---------------------------------------------------------------------------
+  function addUrls(urls, source, extra) {
+    const created = [];
+    const list = urls.slice(0, 200);
+    list.forEach((u, i) => {
+      try {
+        const t = createTask(Object.assign({ url: u, index: i + 1, totalItems: list.length }, extra || {}));
+        created.push(t);
+      } catch (e) {
+        toast('跳过：' + u + '（' + e.message + '）');
+      }
+    });
+    if (!created.length) return [];
+    togglePanel(true);
+    // 用户手势只在「点击/按键」的同步调用栈里有效；排队/跨 tick 启动会丢掉它
+    const inGesture = source === 'gesture';
+    created.forEach((t) => startTask(t, inGesture));
+    return created;
+  }
+
+  /** 统一 API：window.__MSDL__.download({url, name, strategy, template}) */
+  async function download(opts) {
+    const o = typeof opts === 'string' ? { url: opts } : opts || {};
+    const t = createTask(o);
+    startTask(t, !!o.immediate);
+    return o.wait === false ? taskView(t) : t.done;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 11. 启动
+  // ---------------------------------------------------------------------------
+  async function init() {
+    try {
+      const stored = {
+        strategy: await kvGet('strategy', settings.strategy),
+        template: await kvGet('template', settings.template),
+        concurrency: await kvGet('concurrency', settings.concurrency),
+        altClick: await kvGet('altClick', settings.altClick),
+        autoFallback: await kvGet('autoFallback', settings.autoFallback),
+        headers: await kvGet('headers', settings.headers),
+      };
+      Object.assign(settings, stored);
+      if (!STRATEGIES[settings.strategy] || !strategyAvailable(settings.strategy)) {
+        settings.strategy = Object.keys(STRATEGIES).find(strategyAvailable) || 'gm_download';
+      }
+    } catch (_) {}
+
+    buildUI();
+
+    if (GMAPI.registerMenu) {
+      try {
+        GMAPI.registerMenu('打开多方案下载器', () => togglePanel(true));
+        GMAPI.registerMenu('从剪贴板添加下载', async () => {
+          try {
+            const txt = await navigator.clipboard.readText();
+            if (txt) addUrls(txt.split(/\s+/).filter(Boolean), 'gesture');
+          } catch (e) { toast('剪贴板读取被拒绝'); }
+        });
+        GMAPI.registerMenu('切换 Alt+点击接管（当前：' + (settings.altClick ? '开' : '关') + '）', () => {
+          settings.altClick = !settings.altClick;
+          kvSet('altClick', settings.altClick);
+          if (ui) applySettingsToUI();
+          toast('Alt+点击接管：' + (settings.altClick ? '已开启' : '已关闭'));
+        });
+      } catch (_) {}
+    }
+
+    // 公开 API（测试/其他脚本可编程调用）
+    window.__MSDL__ = {
+      version: VERSION,
+      manager: managerName,
+      strategies: () =>
+        Object.keys(STRATEGIES).map((k) => ({
+          key: k, label: STRATEGIES[k].label, available: strategyAvailable(k),
+          progress: STRATEGIES[k].progress, memory: STRATEGIES[k].memory, crossOrigin: STRATEGIES[k].crossOrigin,
+        })),
+      download,
+      add: (urls, opts) => addUrls([].concat(urls), 'api', opts),
+      tasks: () => tasks.map(taskView),
+      abort: (id) => { const t = tasks.find((x) => x.id === id); if (t) abortTask(t); },
+      clear: () => { tasks.length = 0; renderTasks(); },
+      openPanel: () => togglePanel(true),
+      closePanel: () => togglePanel(false),
+      settings,
+      utils: { sanitizeName, applyTemplate, fmtBytes, fmtSpeed, fmtEta, parseContentDisposition, basenameFromUrl, splitName },
+      _ui: () => ui,
+    };
+    try { window[NS] = window.__MSDL__; } catch (_) {}
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();

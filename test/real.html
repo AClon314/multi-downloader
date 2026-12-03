@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多方案下载器 · 真机页面（无垫片）</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.7 system-ui, -apple-system, "PingFang SC", sans-serif; margin: 0; padding: 32px; background: #f7f8fa; color: #1f2329; }
+  @media (prefers-color-scheme: dark) { body { background: #16181d; color: #e6e8eb; } .card { background: #21252b !important; } }
+  .card { background: #fff; border-radius: 12px; padding: 18px 20px; margin: 16px 0; box-shadow: 0 1px 3px rgba(0,0,0,.08); max-width: 900px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; background: rgba(128,128,128,.14); padding: 1px 5px; border-radius: 5px; }
+  .ok { color: #14833b; font-weight: 650; }
+  .bad { color: #c62828; font-weight: 650; }
+  table { border-collapse: collapse; font-size: 12.5px; }
+  td, th { padding: 3px 10px; border-bottom: 1px solid rgba(128,128,128,.2); text-align: left; }
+  a { color: #2b7cff; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>多方案下载器 · 真机验证页</h1>
+  <p>这一页<strong>不加载任何 GM 垫片</strong>，只用来验证真实油猴管理器（Tampermonkey / Violentmonkey）注入后的行为。
+     右下角若出现蓝色 ⤓ 按钮，说明脚本已被管理器注入成功。</p>
+  <p id="probe">检测中…</p>
+  <p>管理器/脚本信息：<code id="meta">—</code></p>
+</div>
+
+<div class="card">
+  <h2 style="font-size:15px;margin:0 0 8px">可下载的测试链接（Alt+点击可接管 / 或粘贴到面板）</h2>
+  <table>
+    <tr><th>用途</th><th>链接</th></tr>
+    <tr><td>1 MiB 具名文件（Range 支持）</td><td><a href="/f/vm-sample.bin?size=1048576">/f/vm-sample.bin?size=1048576</a></td></tr>
+    <tr><td>6 MiB 限速 3 MiB/s（看进度/速度/ETA）</td><td><a href="/f/slow-6mb.bin?size=6291456&rate=3145728">/f/slow-6mb.bin?size=6291456&amp;rate=3145728</a></td></tr>
+    <tr><td>Content-Disposition 命名</td><td><a href="/f/cdname.bin?size=262144&cd=1">/f/cdname.bin?size=262144&amp;cd=1</a></td></tr>
+    <tr><td>跨域 127.0.0.2 无 CORS</td><td><a href="//127.0.0.2:8765/f/xorigin.bin?size=262144&cors=0">//127.0.0.2:8765/f/xorigin.bin?size=262144&amp;cors=0</a></td></tr>
+    <tr><td>跨域 127.0.0.2 允许 CORS</td><td><a href="//127.0.0.2:8765/f/xorigin-cors.bin?size=262144&cors=1">//127.0.0.2:8765/f/xorigin-cors.bin?size=262144&amp;cors=1</a></td></tr>
+    <tr><td>404</td><td><a href="/404">/404</a></td></tr>
+  </table>
+  <p style="font-size:12.5px;color:#6b7280;margin-top:10px">
+    提示：把上面链接的地址粘进面板可以指定方案；<code>__MSDL__.download({url,strategy,name})</code> 也可直接编程调用。
+  </p>
+</div>
+
+<div class="card">
+  <h2 style="font-size:15px;margin:0 0 8px">最近任务</h2>
+  <pre id="tasks" style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin:0">—</pre>
+</div>
+
+<script>
+(async function () {
+  const probe = document.getElementById('probe');
+  const meta = document.getElementById('meta');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 管理器若把脚本跑在隔离世界（Violentmonkey MV3 默认如此），window.__MSDL__ 不可见，
+  // 但 DOM 是共享的 —— 用面板宿主节点判断注入是否成功。
+  const injected = () => !!document.querySelector('#msdl-host')?.shadowRoot;
+  const ok = await (async () => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) { if (injected()) return true; await sleep(100); }
+    return false;
+  })();
+  probe.innerHTML = ok
+    ? '<span class="ok">✔ 脚本已注入</span>' +
+      (window.__MSDL__ ? '（页面世界可见 __MSDL__，v' + window.__MSDL__.version + '）'
+                       : '（运行在管理器隔离世界中，面板走 DOM，__MSDL__ 对页面不可见 —— 正常）')
+    : '<span class="bad">✘ 未检测到脚本</span>（管理器未启用 / 未安装 / 需开启"允许用户脚本"）';
+  if (ok && window.__MSDL__) {
+    meta.textContent = 'manager=' + __MSDL__.manager + ' · strategies=' +
+      __MSDL__.strategies().map((s) => s.key + (s.available ? '' : '✗')).join(',');
+  } else if (ok) {
+    const sel = document.querySelector('#msdl-host').shadowRoot.querySelector('select');
+    meta.textContent = 'isolated world · 可选方案数=' + (sel ? sel.options.length : '?');
+  }
+  // 任务列表从面板 DOM 抓（隔离世界也能读）
+  const tasksEl = document.getElementById('tasks');
+  setInterval(() => {
+    const host = document.querySelector('#msdl-host');
+    const rows = host && host.shadowRoot ? host.shadowRoot.querySelectorAll('.row-task') : [];
+    tasksEl.textContent = rows.length
+      ? [...rows].map((r) => (r.innerText || '').replace(/\s*\n\s*/g, '  ').slice(0, 180)).join('\n')
+      : '—';
+  }, 500);
+})();
+</script>
+</body>
+</html>

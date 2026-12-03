@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多方案下载器 · 测试台</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 system-ui, -apple-system, "PingFang SC", sans-serif; margin: 0; padding: 28px 32px 120px; background: #f7f8fa; color: #1f2329; }
+  @media (prefers-color-scheme: dark) { body { background: #16181d; color: #e6e8eb; } .card { background: #21252b !important; } }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .card { background: #fff; border-radius: 12px; padding: 16px 18px; margin: 16px 0; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .meta { color: #6b7280; font-size: 12.5px; }
+  button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid #d5d8dd; background: #f2f4f7; cursor: pointer; }
+  button.primary { background: #2b7cff; border-color: #2b7cff; color: #fff; }
+  #results { font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; background: rgba(128,128,128,.09); padding: 12px; border-radius: 10px; min-height: 140px; }
+  .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: #4b5563; }
+  pre#records { font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>多方案下载器 · 测试台</h1>
+<div class="meta" id="info">加载中…</div>
+
+<div class="card">
+  <div class="filters">
+    <button id="run" class="primary">运行全部测试</button>
+    <button id="openPanel">打开面板</button>
+    <button id="reset">重置计数</button>
+    <label><input type="checkbox" id="blockReal" checked> 拦截真实存盘（仅比对内容哈希）</label>
+    <span id="counts"></span>
+  </div>
+  <pre id="results">未运行。</pre>
+</div>
+
+<div class="card">
+  <div class="meta">落盘记录（文件名 / 字节数 / sha256 前 16 位 / 通道）</div>
+  <pre id="records">—</pre>
+</div>
+
+<script src="/test/gm-shim.js"></script>
+<script src="/userscript/multi-download.user.js"></script>
+<script>
+(function () {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ORIGIN = location.origin;                 // 127.0.0.1:8765
+  const ALT_ORIGIN = location.protocol + '//127.0.0.2:' + location.port; // 跨域用
+
+  window.__RESULTS__ = [];
+  window.__DONE__ = false;
+
+  function assert(c, m) { if (!c) throw new Error(m || 'assert failed'); }
+  function assertEq(a, b, m) {
+    if (a !== b) throw new Error((m || 'not equal') + ' — 期望 ' + JSON.stringify(b) + '，实际 ' + JSON.stringify(a));
+  }
+  function assertNE(a, b, m) { if (a === b) throw new Error((m || 'unexpected equal') + ' — 都是 ' + JSON.stringify(a)); }
+  async function waitFor(fn, timeout = 20000, step = 50) {
+    const t0 = Date.now();
+    for (;;) {
+      const v = await fn();
+      if (v) return v;
+      if (Date.now() - t0 > timeout) throw new Error('waitFor 超时（' + timeout + 'ms）');
+      await sleep(step);
+    }
+  }
+  async function shaOf(size) {
+    const r = await fetch(ORIGIN + '/hash?size=' + size);
+    return (await r.text()).trim();
+  }
+  function dlUrl(base, size, extra, fileName) {
+    const b = base || ORIGIN;
+    if (fileName != null) return b + '/f/' + encodeURIComponent(fileName) + '?size=' + size + (extra ? '&' + extra : '');
+    return b + '/dl?size=' + size + (extra ? '&' + extra : '');
+  }
+
+  const tests = [];
+  function test(name, fn) { tests.push({ name, fn }); }
+
+  // 跑一次下载，收集落盘记录
+  async function runDownload(opts) {
+    const before = S_saved().length;
+    const res = await __MSDL__.download(Object.assign({ wait: true }, opts));
+    let rec = null;
+    if (res && res.ok) {
+      try { await waitFor(() => S_saved().length > before, 8000) } catch (_) {}
+      rec = S_saved()[S_saved().length - 1] || null;
+      if (rec) { try { await waitFor(() => rec.done, 8000) } catch (_) {} }
+    }
+    return { res, rec, task: (res && res.task) || null };
+  }
+  const S_saved = () => window.__SHIM__.saved;
+
+  // ---------------------------------------------------------------- tests
+  test('工具：文件名清洗', () => {
+    const u = __MSDL__.utils;
+    assertEq(u.sanitizeName('a/b:c*?.zip'), 'a_b_c__.zip', '非法字符替换');
+    assertEq(u.sanitizeName('  ..trail.  '), 'trail', '去首尾空白与点');
+    assertEq(u.sanitizeName('CON.txt'), '_CON.txt', 'Windows 保留名');
+    assertEq(u.sanitizeName('', 'fallback.bin'), 'fallback.bin', '空名回落');
+    assertEq(u.sanitizeName('x'.repeat(300) + '.bin').length, 180, '超长截断保留扩展名');
+    assert(u.sanitizeName('x'.repeat(300) + '.bin').endsWith('.bin'), '扩展名保留');
+  });
+
+  test('工具：模板与来源解析', () => {
+    const u = __MSDL__.utils;
+    assertEq(u.applyTemplate('{name}{ext}', { url: 'http://h/a/报告 v2.pdf', orig: '报告 v2.pdf' }), '报告 v2.pdf');
+    const t = u.applyTemplate('{date}-{name}{ext}', { url: 'http://h/x/y.tar.gz', orig: 'y.tar.gz' });
+    assert(/^\d{8}-y\.tar\.gz$/.test(t), '日期前缀下划线化：' + t);
+    assertEq(u.basenameFromUrl('http://h/a/b/%E4%B8%AD%E6%96%87.bin'), '中文.bin', 'URL 百分号解码');
+    assertEq(u.parseContentDisposition('attachment; filename="f.bin"; filename*=UTF-8\'\'%E6%8A%A5%E5%91%8A.txt'), '报告.txt', 'RFC5987');
+    assertEq(u.parseContentDisposition('attachment; filename="plain.bin"'), 'plain.bin', '普通 filename');
+  });
+
+  test('方案能力矩阵', () => {
+    const list = __MSDL__.strategies();
+    const keys = list.map((s) => s.key);
+    for (const k of ['gm_download', 'gm_xhr_blob', 'fetch_blob', 'fetch_to_file', 'chunked_range', 'native']) {
+      assert(keys.includes(k), '缺少方案 ' + k);
+    }
+    for (const s of list) assert(typeof s.available === 'boolean', s.key + ' available 应为布尔');
+    assert(list.find((s) => s.key === 'gm_xhr_blob').available, '垫片应提供 GM_xmlhttpRequest');
+    assert(window.__SHIM__.menus.length >= 1, '应注册菜单命令');
+  });
+
+  test('fetch_blob：同源 1 MiB + 模板改名', async () => {
+    const size = 1 << 20;
+    const { res, rec } = await runDownload({
+      url: dlUrl(ORIGIN, size, '', 'sample.bin'),
+      strategy: 'fetch_blob',
+      template: 'renamed-{name}{ext}',
+    });
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    assertEq(res.task.status, 'done');
+    assertEq(rec.name, 'renamed-sample.bin', '模板改名');
+    assertEq(rec.size, size, '字节数');
+    assertEq(rec.sha256, await shaOf(size), '内容哈希');
+  });
+
+  test('gm_xhr_blob：3 MiB + 用 Content-Disposition 命名', async () => {
+    const size = 3 << 20;
+    const { res, rec } = await runDownload({
+      url: dlUrl(ORIGIN, size, 'cd=1', '报告 final.txt'),
+      strategy: 'gm_xhr_blob',
+      template: '{name}{ext}',
+    });
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    assertEq(rec.name, '报告 final.txt', 'CD 文件名生效');
+    assertEq(rec.size, size);
+    assertEq(rec.sha256, await shaOf(size));
+  });
+
+  test('chunked_range：4 MiB × 4 路分片拼接校验', async () => {
+    const size = 4 << 20;
+    __MSDL__.settings.concurrency = 4;
+    const { res, rec } = await runDownload({ url: dlUrl(ORIGIN, size, 'ranges=1'), strategy: 'chunked_range' });
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    assertEq(rec.size, size);
+    assertEq(rec.sha256, await shaOf(size), '分片拼接必须与整文件一致');
+    assertEq(res.task.total, size, '总大小');
+  });
+
+  test('chunked_range：服务器不支持 Range → 明确报错', async () => {
+    __MSDL__.settings.autoFallback = false;
+    const { res } = await runDownload({ url: dlUrl(ORIGIN, 2 << 20, 'ranges=0'), strategy: 'chunked_range' });
+    assert(!res.ok, '应失败');
+    assert(/Range/i.test(res.error), '错误应说明 Range：' + res.error);
+    __MSDL__.settings.autoFallback = true;
+  });
+
+  test('自动回退：Range 失败后换方案成功', async () => {
+    __MSDL__.settings.autoFallback = true;
+    const size = 2 << 20;
+    const before = S_saved().length;
+    const res = await __MSDL__.download({ url: dlUrl(ORIGIN, size, 'ranges=0'), strategy: 'chunked_range', wait: true });
+    assert(res.ok, '回退后应成功：' + (res.error || ''));
+    assert(res.task.status === 'done');
+    assertNE(res.task.strategy, 'chunked_range', '应换到别的方案');
+    await waitFor(() => S_saved().length > before, 6000);
+    const rec = S_saved()[S_saved().length - 1];
+    await waitFor(() => rec.done, 6000);
+    assertEq(rec.sha256, await shaOf(size), '回退下载内容正确');
+  });
+
+  test('404 → 失败状态与可读错误', async () => {
+    __MSDL__.settings.autoFallback = false;
+    const { res } = await runDownload({ url: ORIGIN + '/404', strategy: 'fetch_blob' });
+    assert(!res.ok, '应失败');
+    assert(/404/.test(res.error), '错误里应有 404：' + res.error);
+    assertEq(res.task.status, 'error');
+  });
+
+  test('CORS：fetch_blob 跨域无头 → 失败可读', async () => {
+    __MSDL__.settings.autoFallback = false;
+    const { res } = await runDownload({ url: dlUrl(ALT_ORIGIN, 256 << 10, 'cors=0'), strategy: 'fetch_blob' });
+    assert(!res.ok, '跨域无 CORS 应失败');
+    assert(res.error && res.error.length > 0, '应给出错误信息');
+  });
+
+  test('CORS：fetch_blob 跨域带 CORS 头 → 成功', async () => {
+    const size = 512 << 10;
+    const { res, rec } = await runDownload({ url: dlUrl(ALT_ORIGIN, size, 'cors=1'), strategy: 'fetch_blob' });
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    assertEq(rec.size, size);
+    assertEq(rec.sha256, await shaOf(size));
+  });
+
+  test('进度 / 速度 / ETA / 已下载-总量：限速下载采样', async () => {
+    const size = 6 << 20; // 6 MiB @ 3 MiB/s ≈ 2s
+    const p = __MSDL__.download({ url: dlUrl(ORIGIN, size, 'rate=3145728'), strategy: 'fetch_blob', name: 'speedtest.bin', wait: true });
+    const samples = [];
+    for (let i = 0; i < 200; i++) {
+      const t = __MSDL__.tasks().find((x) => x.name === 'speedtest.bin');
+      if (t && t.status === 'running') samples.push({ loaded: t.loaded, total: t.total, speed: t.speed, eta: t.eta, percent: t.percent });
+      if (t && (t.status === 'done' || t.status === 'error')) break;
+      await sleep(80);
+    }
+    const res = await p;
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    assert(samples.length >= 3, '采样点太少：' + samples.length);
+    const withTotal = samples.filter((s) => s.total === size);
+    assert(withTotal.length > 0, 'total 应等于文件大小，实得 ' + samples.map((s) => s.total).join(','));
+    const withSpeed = samples.filter((s) => s.speed > 0);
+    assert(withSpeed.length > 0, '应计算出下载速度');
+    const withEta = samples.filter((s) => s.eta != null && s.eta >= 0);
+    assert(withEta.length > 0, '应计算出 ETA');
+    const withPct = samples.filter((s) => s.percent > 0 && s.percent <= 100);
+    assert(withPct.length > 0, '应计算出百分比');
+    let last = -1, mono = true;
+    for (const s of samples) { if (s.loaded < last) mono = false; last = s.loaded; }
+    assert(mono, '已下载字节应单调递增');
+    const done = __MSDL__.tasks().find((x) => x.name === 'speedtest.bin');
+    assertEq(done.percent, 100, '完成后百分比 100');
+    window.__SPEED_SAMPLES__ = samples;
+  });
+
+  test('中止：限速下载中途取消', async () => {
+    const before = S_saved().length;
+    const p = __MSDL__.download({ url: dlUrl(ORIGIN, 12 << 20, 'rate=2097152'), strategy: 'fetch_blob', name: 'abort-me.bin', wait: true });
+    const t = await waitFor(() => {
+      const x = __MSDL__.tasks().find((y) => y.name === 'abort-me.bin');
+      return x && x.status === 'running' && x.loaded > 300000 ? x : null;
+    }, 8000);
+    __MSDL__.abort(t.id);
+    const res = await p;
+    assert(!res.ok, '应被中止');
+    assert(res.aborted, 'res.aborted 应为 true');
+    await sleep(400);
+    assertEq(S_saved().length, before, '中止后不应落盘');
+  });
+
+  test('native：<a download> 改名', async () => {
+    const size = 128 << 10;
+    const before = S_saved().length;
+    const res = await __MSDL__.download({ url: dlUrl(ORIGIN, size), strategy: 'native', name: 'native-改名.dat', wait: true });
+    assert(res.ok, '失败：' + (res.error || ''));
+    await waitFor(() => S_saved().length > before, 5000);
+    const rec = S_saved()[S_saved().length - 1];
+    await waitFor(() => rec.done, 5000);
+    assertEq(rec.name, 'native-改名.dat');
+    assertEq(rec.size, size);
+    assertEq(rec.via, 'anchor');
+  });
+
+  test('fetch_to_file：无用户手势时给出明确提示', async () => {
+    __MSDL__.settings.autoFallback = false;
+    const { res } = await runDownload({ url: dlUrl(ORIGIN, 128 << 10), strategy: 'fetch_to_file' });
+    assert(!res.ok, '无手势时应失败而不是静默');
+    assert(/手势|gesture|user activation|File System/i.test(res.error), '错误应可读：' + res.error);
+  });
+
+  test('gm_download：走管理器通道 + 进度事件', async () => {
+    __MSDL__.settings.autoFallback = false;
+    const size = 2 << 20;
+    const progBefore = window.__SHIM__.progress.length;
+    const { res, rec } = await runDownload({ url: dlUrl(ORIGIN, size), strategy: 'gm_download', name: 'via-gm-download.bin' });
+    assert(res.ok, '失败：' + (res.error || ''));
+    assertEq(rec.name, 'via-gm-download.bin');
+    assertEq(rec.size, size);
+    assertEq(rec.via, 'GM_download');
+    const got = window.__SHIM__.progress.slice(progBefore).filter((p) => p.total === size);
+    assert(got.length > 0, 'GM_download 应上报进度事件');
+    assert(got[got.length - 1].loaded === size, '最后一条进度应等于总大小');
+    __MSDL__.settings.autoFallback = true;
+  });
+
+  test('多 URL 批量 + {index}/{total} 模板', async () => {
+    const list = [dlUrl(ORIGIN, 64 << 10, '', 'sample.bin'), dlUrl(ORIGIN, 96 << 10, '', 'sample.bin')];
+    const created = __MSDL__.add(list, { template: 'batch-{index}of{total}-{name}{ext}' });
+    assertEq(created.length, 2, '应创建 2 个任务');
+    for (const t of created) await t.done;
+    const recs = S_saved().slice(-2);
+    await Promise.all(recs.map((r) => waitFor(() => r.done, 6000)));
+    assertEq(recs[0].name, 'batch-1of2-sample.bin');
+    assertEq(recs[1].name, 'batch-2of2-sample.bin');
+    assertEq(recs[0].size + recs[1].size, (64 << 10) + (96 << 10));
+  });
+
+  // ---------------------------------------------------------------- runner
+  function paintRecords() {
+    const rows = S_saved().map((r) =>
+      (r.name || '?') + '  ' + (r.size == null ? '…' : r.size + ' B') + '  ' +
+      (r.sha256 ? r.sha256.slice(0, 16) : '—') + '  via ' + r.via + (r.done === false ? ' (pending)' : '')
+    );
+    $('#records').textContent = rows.length ? rows.join('\n') : '—';
+    $('#counts').textContent = '落盘 ' + rows.length + ' 个 · 菜单 ' + window.__SHIM__.menus.length + ' 个 · 通知 ' + window.__SHIM__.notes.length + ' 个';
+  }
+
+  window.__runTests = async function (only) {
+    const list = only ? tests.filter((t) => t.name.includes(only)) : tests;
+    window.__RESULTS__ = [];
+    window.__DONE__ = false;
+    $('#results').textContent = '运行中… (' + window.__SHIM__.mode + ')';
+    __MSDL__.settings.autoFallback = false;
+    for (const t of list) {
+      const t0 = performance.now();
+      let rec;
+      try {
+        await t.fn();
+        rec = { name: t.name, ok: true };
+      } catch (e) {
+        rec = { name: t.name, ok: false, error: (e && (e.message || String(e))) || 'error' };
+      }
+      rec.ms = Math.round(performance.now() - t0);
+      window.__RESULTS__.push(rec);
+      const fails = window.__RESULTS__.filter((r) => !r.ok).length;
+      $('#results').textContent =
+        window.__RESULTS__.map((r) => (r.ok ? '✅ ' : '❌ ') + r.name + (r.ok ? '' : '  ::  ' + r.error) + '  (' + r.ms + 'ms)').join('\n') +
+        '\n\n' + (window.__RESULTS__.length - fails) + '/' + window.__RESULTS__.length + ' 通过 · shim=' + window.__SHIM__.mode;
+      paintRecords();
+      await sleep(60);
+    }
+    window.__DONE__ = true;
+    return window.__RESULTS__;
+  };
+
+  $('#run').addEventListener('click', () => window.__runTests());
+  $('#openPanel').addEventListener('click', () => __MSDL__.openPanel());
+  $('#reset').addEventListener('click', () => { window.__SHIM__.reset(); paintRecords(); });
+  $('#blockReal').addEventListener('change', (e) => { window.__SHIM__.blockReal = e.target.checked; });
+
+  (async function boot() {
+    await waitFor(() => window.__MSDL__, 10000);
+    const list = __MSDL__.strategies();
+    $('#info').textContent =
+      '管理器：' + __MSDL__.manager + '（垫片模式：' + window.__SHIM__.mode + '） · 方案：' +
+      list.map((s) => s.key + (s.available ? '' : '(不可用)')).join(', ') +
+      ' · 页面：' + location.href;
+    setInterval(paintRecords, 800);
+    if (new URLSearchParams(location.search).get('run') === '1') window.__runTests();
+    window.__BOOTED__ = true;
+  })();
+})();
+</script>
+</body>
+</html>
