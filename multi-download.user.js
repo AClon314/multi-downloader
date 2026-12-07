@@ -2,7 +2,7 @@
 // @name         多方案下载器 · Multi-Strategy Downloader
 // @name:en      Multi-Strategy Downloader
 // @namespace    https://github.com/userscript/multi-downloader
-// @version      1.0.0
+// @version      1.0.1
 // @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
 // @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
 // @author       you
@@ -30,7 +30,7 @@
   if (window.top !== window.self) return;
   if (window[NS]) return;
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const KB = 1024;
   const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
 
@@ -728,6 +728,7 @@
     altClick: true,
     autoFallback: true,
     headers: '',
+    theme: 'auto', // auto | light | dark
   };
 
   function createTask(opts) {
@@ -1011,11 +1012,78 @@
   const CSS = `
   :host { all: initial; }
   * { box-sizing: border-box; }
+
+  /* ---- 主题变量（浅色为默认，深色由 .root[data-theme=dark] 覆盖） ---- */
+  .root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --fg: #1f2329;
+    --card: #fafbfc;
+    --border: rgba(128, 128, 128, .2);
+    --border-strong: rgba(128, 128, 128, .35);
+    --input-bg: #ffffff;
+    --input-border: #d5d8dd;
+    --muted: #6b7280;
+    --muted-2: #9aa1ad;
+    --btn-bg: #f2f4f7;
+    --btn-bg-hover: #e8ebf0;
+    --accent: #1f6ae6;
+    --accent-hover: #1b5ed1;
+    --accent-fg: #ffffff;
+    --link: #1b56d6;
+    --tag-bg: #e8efff;
+    --tag-fg: #1b56d6;
+    --ok-bg: #e3f8ec;
+    --ok-fg: #0f7a35;
+    --err-bg: #ffecec;
+    --err-fg: #c62828;
+    --idle-bg: #f1f2f4;
+    --bar: rgba(128, 128, 128, .22);
+    --bar-fill: linear-gradient(90deg, #2b7cff, #4d9bff);
+    --bar-err: #ff7875;
+    --panel-shadow: 0 18px 48px rgba(0, 0, 0, .28), 0 0 0 1px rgba(0, 0, 0, .06);
+    --launcher-shadow: 0 6px 18px rgba(0, 0, 0, .28);
+    --toast-bg: #1f2329;
+    --toast-fg: #ffffff;
+  }
+  .root[data-theme='dark'] {
+    color-scheme: dark;
+    --bg: #1e2127;
+    --fg: #e6e8eb;
+    --card: #262a31;
+    --border: rgba(255, 255, 255, .1);
+    --border-strong: rgba(255, 255, 255, .18);
+    --input-bg: #171a1f;
+    --input-border: #363c46;
+    --muted: #9aa1ad;
+    --muted-2: #7b828e;
+    --btn-bg: #32373f;
+    --btn-bg-hover: #3c424b;
+    --accent: #4d9bff;
+    --accent-hover: #6bb0ff;
+    --accent-fg: #0d1117;
+    --link: #82b9ff;
+    --tag-bg: #1d3357;
+    --tag-fg: #9dc6ff;
+    --ok-bg: #14351f;
+    --ok-fg: #6ee7a0;
+    --err-bg: #3d1a1a;
+    --err-fg: #ff9d9d;
+    --idle-bg: #2b2f36;
+    --bar: rgba(255, 255, 255, .14);
+    --bar-fill: linear-gradient(90deg, #2b7cff, #6bb0ff);
+    --bar-err: #ff7875;
+    --panel-shadow: 0 18px 48px rgba(0, 0, 0, .62), 0 0 0 1px rgba(255, 255, 255, .08);
+    --launcher-shadow: 0 6px 18px rgba(0, 0, 0, .5);
+    --toast-bg: #3c424b;
+    --toast-fg: #ffffff;
+  }
+
   .launcher {
     position: fixed; right: 18px; bottom: 18px; z-index: 2147483001;
     width: 44px; height: 44px; border-radius: 50%; border: none; cursor: pointer;
-    background: linear-gradient(145deg,#2b7cff,#1b56d6); color: #fff; font-size: 20px;
-    box-shadow: 0 6px 18px rgba(0,0,0,.28); display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(145deg, #2b7cff, #1b56d6); color: #fff; font-size: 20px;
+    box-shadow: var(--launcher-shadow); display: flex; align-items: center; justify-content: center;
     font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", sans-serif;
     transition: transform .15s ease, box-shadow .15s ease;
   }
@@ -1030,78 +1098,78 @@
     position: fixed; right: 18px; bottom: 74px; z-index: 2147483000;
     width: 480px; max-width: calc(100vw - 36px); max-height: min(78vh, 720px);
     display: none; flex-direction: column; overflow: hidden;
-    background: #fff; color: #1f2329; border-radius: 14px;
-    box-shadow: 0 18px 48px rgba(0,0,0,.28), 0 0 0 1px rgba(0,0,0,.06);
+    background: var(--bg); color: var(--fg); border-radius: 14px;
+    box-shadow: var(--panel-shadow);
     font: 13px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   }
   .panel.open { display: flex; }
-  @media (prefers-color-scheme: dark) {
-    .panel { background: #22252b; color: #e6e8eb; box-shadow: 0 18px 48px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); }
-    .row-task { background: #2a2e35; }
-    .input, .textarea, .select { background: #1b1e23 !important; color: #e6e8eb !important; border-color: #3a3f48 !important; }
-    .hint, .desc { color: #9aa1ad !important; }
-    .btn { background: #32373f !important; color: #e6e8eb !important; }
-    .btn:hover { background: #3c424b !important; }
-  }
-  .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; border-bottom: 1px solid rgba(128,128,128,.22); }
-  .head h1 { font-size: 14px; font-weight: 650; margin: 0; flex: 1; }
+  .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; border-bottom: 1px solid var(--border); }
+  .head h1 { font-size: 14px; font-weight: 650; margin: 0; flex: 1; color: var(--fg); }
   .head .ver { font-size: 11px; opacity: .55; font-weight: 400; }
   .body { padding: 12px 14px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #6b7280; }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
   .input, .textarea, .select {
-    width: 100%; border: 1px solid #d5d8dd; border-radius: 8px; padding: 6px 8px;
-    font: inherit; font-size: 12px; background: #fff; color: inherit; outline: none;
+    width: 100%; border: 1px solid var(--input-border); border-radius: 8px; padding: 6px 8px;
+    font: inherit; font-size: 12px; background: var(--input-bg); color: var(--fg); outline: none;
   }
-  .input:focus, .textarea:focus, .select:focus { border-color: #2b7cff; box-shadow: 0 0 0 3px rgba(43,124,255,.16); }
+  .select option { background: var(--input-bg); color: var(--fg); }
+  .input::placeholder, .textarea::placeholder { color: var(--muted-2); }
+  .input:focus, .textarea:focus, .select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(43, 124, 255, .18); }
   .textarea { min-height: 54px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .btn {
-    border: 1px solid transparent; background: #f2f4f7; color: #1f2329; border-radius: 8px;
+    border: 1px solid transparent; background: var(--btn-bg); color: var(--fg); border-radius: 8px;
     padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
   }
-  .btn:hover { background: #e8ebf0; }
-  .btn.primary { background: #2b7cff; color: #fff; }
-  .btn.primary:hover { background: #1f6ae6; }
-  .btn.ghost { background: transparent; border-color: rgba(128,128,128,.35); }
+  .btn:hover { background: var(--btn-bg-hover); }
+  .btn.primary { background: var(--accent); color: var(--accent-fg); }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.ghost { background: transparent; border-color: var(--border-strong); color: var(--fg); }
+  .btn.ghost:hover { background: var(--btn-bg); }
   .btn.tiny { padding: 2px 7px; font-size: 11px; }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
-  .hint { font-size: 11px; color: #6b7280; }
+  .hint { font-size: 11px; color: var(--muted); }
   .tasks { display: flex; flex-direction: column; gap: 8px; }
-  .empty { padding: 18px 8px; text-align: center; color: #9aa1ad; font-size: 12px; }
-  .row-task { border: 1px solid rgba(128,128,128,.2); border-radius: 10px; padding: 8px 10px; background: #fafbfc; }
+  .empty { padding: 18px 8px; text-align: center; color: var(--muted-2); font-size: 12px; }
+  .row-task { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); color: var(--fg); }
   .task-top { display: flex; gap: 6px; align-items: center; }
   .task-name { flex: 1; min-width: 0; }
   .task-name .input { padding: 4px 6px; font-size: 12px; }
-  .tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: #e8efff; color: #1b56d6; white-space: nowrap; }
-  .tag.done { background: #e6f7ed; color: #14833b; }
-  .tag.error { background: #ffecec; color: #c62828; }
-  .tag.aborted { background: #f1f2f4; color: #6b7280; }
-  .tag.running { background: #e8efff; color: #1b56d6; }
-  .tag.queued { background: #f1f2f4; color: #6b7280; }
-  .bar { height: 6px; border-radius: 4px; background: rgba(128,128,128,.22); overflow: hidden; margin: 7px 0 5px; position: relative; }
-  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg,#2b7cff,#4d9bff); transition: width .18s linear; }
+  .tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--tag-bg); color: var(--tag-fg); white-space: nowrap; }
+  .tag.done { background: var(--ok-bg); color: var(--ok-fg); }
+  .tag.error { background: var(--err-bg); color: var(--err-fg); }
+  .tag.aborted, .tag.queued { background: var(--idle-bg); color: var(--muted); }
+  .tag.running { background: var(--tag-bg); color: var(--tag-fg); }
+  .bar { height: 6px; border-radius: 4px; background: var(--bar); overflow: hidden; margin: 7px 0 5px; position: relative; }
+  .bar > i { display: block; height: 100%; width: 0%; background: var(--bar-fill); transition: width .18s linear; }
   .bar.indet > i { width: 35% !important; animation: indet 1.1s ease-in-out infinite; }
   @keyframes indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
-  .bar.err > i { background: #ff7875; }
+  .bar.err > i { background: var(--bar-err); }
   .stat { display: flex; gap: 10px; align-items: baseline; font-variant-numeric: tabular-nums; font-size: 11.5px; flex-wrap: wrap; }
   .stat b { font-weight: 650; font-size: 12.5px; }
   .stat .sep { opacity: .35; }
   .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
   .task-actions { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
-  .msg { font-size: 11px; margin-top: 5px; color: #c62828; word-break: break-word; }
-  .msg.ok { color: #14833b; }
-  details.help { border-top: 1px dashed rgba(128,128,128,.3); padding-top: 8px; }
-  details.help summary { cursor: pointer; font-size: 12px; color: #2b7cff; }
-  details.help .desc { font-size: 11.5px; color: #4b5563; margin: 6px 0 0; }
-  details.help .item { margin: 8px 0 0; padding-left: 8px; border-left: 2px solid rgba(43,124,255,.35); }
-  details.help .item h4 { margin: 0 0 2px; font-size: 11.5px; }
+  .msg { font-size: 11px; margin-top: 5px; color: var(--err-fg); word-break: break-word; }
+  .msg.ok { color: var(--ok-fg); }
+  details.help { border-top: 1px dashed var(--border-strong); padding-top: 8px; }
+  details.help summary { cursor: pointer; font-size: 12px; color: var(--link); }
+  details.help .desc { font-size: 11.5px; color: var(--muted); margin: 6px 0 0; }
+  details.help .item { margin: 8px 0 0; padding-left: 8px; border-left: 2px solid var(--border-strong); }
+  details.help .item h4 { margin: 0 0 2px; font-size: 11.5px; color: var(--fg); }
   details.help .item p { margin: 2px 0; }
-  .bad { color: #c62828; }
-  .good { color: #14833b; }
-  .foot { display: flex; gap: 8px; align-items: center; padding: 8px 14px; border-top: 1px solid rgba(128,128,128,.22); }
-  .foot .summary { flex: 1; font-size: 11px; color: #6b7280; font-variant-numeric: tabular-nums; }
-  .dragover { outline: 2px dashed #2b7cff; outline-offset: -6px; }
+  .bad { color: var(--err-fg); }
+  .good { color: var(--ok-fg); }
+  .foot { display: flex; gap: 8px; align-items: center; padding: 8px 14px; border-top: 1px solid var(--border); }
+  .foot .summary { flex: 1; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .dragover { outline: 2px dashed var(--accent); outline-offset: -6px; }
+  .toast {
+    position: fixed; right: 18px; bottom: 130px; z-index: 2147483002;
+    background: var(--toast-bg); color: var(--toast-fg); padding: 8px 12px; border-radius: 8px;
+    font: 12px system-ui, -apple-system, "PingFang SC", sans-serif;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .35); opacity: .97; max-width: 380px;
+  }
   `;
 
   function el(tag, props, children) {
@@ -1170,6 +1238,7 @@
 
     const tasksBox = el('div', { class: 'tasks' });
     const summary = el('div', { class: 'summary', text: '' });
+    const themeBtn = el('button', { class: 'btn tiny ghost', text: '🌓', title: '主题：自动 / 浅色 / 深色', onclick: () => cycleTheme() });
 
     const help = el('details', { class: 'help' }, [
       el('summary', { text: '各方案适用 / 不适用场景（点击展开）' }),
@@ -1190,7 +1259,8 @@
     const panel = el('div', { class: 'panel' }, [
       el('div', { class: 'head' }, [
         el('h1', {}, [document.createTextNode('多方案下载器 '), el('span', { class: 'ver', text: 'v' + VERSION + ' · ' + managerName })]),
-        el('button', { class: 'btn tiny ghost', text: '✕', onclick: () => togglePanel(false) }),
+        themeBtn,
+        el('button', { class: 'btn tiny ghost', text: '✕', title: '关闭', onclick: () => togglePanel(false) }),
       ]),
       el('div', { class: 'body' }, [
         el('div', { class: 'grid' }, [
@@ -1211,11 +1281,14 @@
       el('div', { class: 'foot' }, [summary, clearBtn]),
     ]);
 
-    root.appendChild(launcher);
-    root.appendChild(panel);
+    // 所有节点挂在同一个 .root 里：主题变量集中在这一层，避免逐条覆盖样式
+    const wrap = el('div', { class: 'root', 'data-theme': 'light' });
+    wrap.appendChild(launcher);
+    wrap.appendChild(panel);
+    root.appendChild(wrap);
 
     ui = {
-      host, root, panel, launcher, badge, tasksBox, summary,
+      host, root: wrap, panel, launcher, badge, tasksBox, summary, themeBtn,
       strategySelect, tplInput, concurrencySelect, headerInput, urlArea,
       altClickBox, autoFallbackBox,
     };
@@ -1328,6 +1401,35 @@
     ui.headerInput.value = settings.headers || '';
     ui.altClickBox.checked = !!settings.altClick;
     ui.autoFallbackBox.checked = !!settings.autoFallback;
+    applyTheme();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9.1 主题：auto 跟随系统，可强制 light / dark（写进 .root[data-theme]）
+  // ---------------------------------------------------------------------------
+  const darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function effectiveTheme() {
+    if (settings.theme === 'dark' || settings.theme === 'light') return settings.theme;
+    return darkQuery && darkQuery.matches ? 'dark' : 'light';
+  }
+  function applyTheme() {
+    if (!ui) return;
+    const t = effectiveTheme();
+    ui.root.dataset.theme = t;
+    ui.themeBtn.textContent = settings.theme === 'auto' ? (t === 'dark' ? '🌙' : '☀️') : t === 'dark' ? '🌙' : '☀️';
+    ui.themeBtn.title = '主题：' + ({ auto: '自动（跟随系统）', light: '浅色', dark: '深色' }[settings.theme] || '自动') + ' · 点击切换';
+  }
+  function cycleTheme() {
+    const order = ['auto', 'light', 'dark'];
+    settings.theme = order[(order.indexOf(settings.theme) + 1) % order.length];
+    applyTheme();
+    kvSet('theme', settings.theme);
+    toast('主题：' + ({ auto: '自动（跟随系统）', light: '浅色', dark: '深色' }[settings.theme]));
+  }
+  if (darkQuery) {
+    const onScheme = () => { if (settings.theme === 'auto') applyTheme(); };
+    if (darkQuery.addEventListener) darkQuery.addEventListener('change', onScheme);
+    else if (darkQuery.addListener) darkQuery.addListener(onScheme);
   }
 
   function togglePanel(force) {
@@ -1343,13 +1445,9 @@
 
   function toast(text) {
     if (!ui) return;
-    const t = el('div', {
-      style:
-        'position:fixed;right:18px;bottom:130px;z-index:2147483002;background:#1f2329;color:#fff;padding:8px 12px;border-radius:8px;font:12px system-ui;box-shadow:0 8px 24px rgba(0,0,0,.3);opacity:.96',
-      text,
-    });
+    const t = el('div', { class: 'toast', text });
     ui.root.appendChild(t);
-    setTimeout(() => t.remove(), 2200);
+    setTimeout(() => t.remove(), 2400);
   }
 
   function mediaUrlFromEvent(e) {
@@ -1597,6 +1695,7 @@
         altClick: await kvGet('altClick', settings.altClick),
         autoFallback: await kvGet('autoFallback', settings.autoFallback),
         headers: await kvGet('headers', settings.headers),
+        theme: await kvGet('theme', settings.theme),
       };
       Object.assign(settings, stored);
       if (!STRATEGIES[settings.strategy] || !strategyAvailable(settings.strategy)) {
@@ -1615,6 +1714,7 @@
             if (txt) addUrls(txt.split(/\s+/).filter(Boolean), 'gesture');
           } catch (e) { toast('剪贴板读取被拒绝'); }
         });
+        GMAPI.registerMenu('切换主题（自动 / 浅色 / 深色）', () => cycleTheme());
         GMAPI.registerMenu('切换 Alt+点击接管（当前：' + (settings.altClick ? '开' : '关') + '）', () => {
           settings.altClick = !settings.altClick;
           kvSet('altClick', settings.altClick);
@@ -1640,6 +1740,8 @@
       clear: () => { tasks.length = 0; renderTasks(); },
       openPanel: () => togglePanel(true),
       closePanel: () => togglePanel(false),
+      setTheme: (t) => { settings.theme = ['auto', 'light', 'dark'].includes(t) ? t : 'auto'; applyTheme(); kvSet('theme', settings.theme); return settings.theme; },
+      currentTheme: () => (ui ? ui.root.dataset.theme : effectiveTheme()),
       settings,
       utils: { sanitizeName, applyTemplate, fmtBytes, fmtSpeed, fmtEta, parseContentDisposition, basenameFromUrl, splitName },
       _ui: () => ui,

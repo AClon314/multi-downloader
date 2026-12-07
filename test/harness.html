@@ -6,7 +6,6 @@
 <style>
   :root { color-scheme: light dark; }
   body { font: 14px/1.6 system-ui, -apple-system, "PingFang SC", sans-serif; margin: 0; padding: 28px 32px 120px; background: #f7f8fa; color: #1f2329; }
-  @media (prefers-color-scheme: dark) { body { background: #16181d; color: #e6e8eb; } .card { background: #21252b !important; } }
   h1 { font-size: 20px; margin: 0 0 4px; }
   .card { background: #fff; border-radius: 12px; padding: 16px 18px; margin: 16px 0; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
   .meta { color: #6b7280; font-size: 12.5px; }
@@ -15,6 +14,14 @@
   #results { font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; background: rgba(128,128,128,.09); padding: 12px; border-radius: 10px; min-height: 140px; }
   .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: #4b5563; }
   pre#records { font-size: 12px; white-space: pre-wrap; }
+
+  @media (prefers-color-scheme: dark) {
+    body { background: #16181d; color: #e6e8eb; }
+    .card { background: #21252b !important; }
+    button { background: #32373f; border-color: #3c424b; color: #e6e8eb; }
+    button.primary { background: #2b7cff; border-color: #2b7cff; color: #fff; }
+    .filters { color: #9aa1ad; }
+  }
 </style>
 </head>
 <body>
@@ -291,9 +298,52 @@
     for (const t of created) await t.done;
     const recs = S_saved().slice(-2);
     await Promise.all(recs.map((r) => waitFor(() => r.done, 6000)));
-    assertEq(recs[0].name, 'batch-1of2-sample.bin');
-    assertEq(recs[1].name, 'batch-2of2-sample.bin');
-    assertEq(recs[0].size + recs[1].size, (64 << 10) + (96 << 10));
+    // 并发完成顺序不保证，按文件名集合断言
+    assertEq(recs.map((r) => r.name).sort().join(','), 'batch-1of2-sample.bin,batch-2of2-sample.bin');
+    assertEq(recs.reduce((a, r) => a + r.size, 0), (64 << 10) + (96 << 10));
+  });
+
+  test('主题：浅色/深色下关键元素对比度 ≥ 4.5', async () => {
+    if (!__MSDL__.tasks().length) {
+      await __MSDL__.download({ url: dlUrl(ORIGIN, 16 << 10, '', 'theme-probe.bin'), strategy: 'fetch_blob', name: 'theme-probe.bin', wait: true });
+    }
+    __MSDL__.openPanel();
+    const sr = document.querySelector('#msdl-host').shadowRoot;
+    const parse = (c) => { const m = c.match(/[\d.]+/g).map(Number); return { r: m[0], g: m[1], b: m[2], a: m.length > 3 ? m[3] : 1 }; };
+    const lum = ({ r, g, b }) => {
+      const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+    const bgOf = (el) => {
+      let n = el;
+      while (n) {
+        const c = parse(getComputedStyle(n).backgroundColor);
+        if (c.a > 0.5) return c;
+        n = n.parentElement || (n.parentNode && n.parentNode.host);
+      }
+      return { r: 255, g: 255, b: 255, a: 1 };
+    };
+    const sels = ['.panel', '.row-task', '.row-task .input', '.row-task .stat', '.foot .summary',
+                  'label.field', '.hint', '.btn.primary', '.btn.ghost', 'details.help summary', '.row-task .tag'];
+    const report = {};
+    for (const theme of ['light', 'dark']) {
+      __MSDL__.setTheme(theme);
+      await sleep(120);
+      assertEq(__MSDL__.currentTheme(), theme, '主题应切换成功');
+      report[theme] = [];
+      for (const sel of sels) {
+        const el = sr.querySelector(sel);
+        assert(el, '缺少元素 ' + sel);
+        const fg = parse(getComputedStyle(el).color);
+        const bg = bgOf(el);
+        const r = ratio(fg, bg);
+        report[theme].push(sel + '=' + r.toFixed(1));
+        assert(r >= 4.5, theme + ' 主题下 ' + sel + ' 对比度只有 ' + r.toFixed(2) + '（< 4.5，会看不清）');
+      }
+    }
+    __MSDL__.setTheme('auto');
+    window.__THEME_REPORT__ = report;
   });
 
   // ---------------------------------------------------------------- runner

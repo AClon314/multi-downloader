@@ -2,7 +2,11 @@
 
 一个单文件油猴脚本（Tampermonkey / Violentmonkey 均可）：**同一份 UI、六种下载方案可切换**，支持**重命名**（模板 + 行内实时改名）与**实时进度**（百分比 / 已下载-总量 / 速度 / ETA），失败可自动换方案重试。
 
-![运行中](docs/screenshot-progress.png)
+**浅色 / 深色**双主题（默认跟随系统，也可在面板里锁定）。
+
+| 浅色 | 深色 |
+|---|---|
+| ![浅色](docs/screenshot-progress.png) | ![深色](docs/screenshot-dark.png) |
 
 ---
 
@@ -86,6 +90,13 @@
 - **ETA**：`(total-loaded)/speed`，只有在 `total` 已知且速度 > 512 B/s 时才显示，否则 `—`
 - 完成后显示 `用时 mm:ss · 均速 …`；总览栏显示任务数、进行中、已完成、失败、已保存总量、合计速度
 
+## 4.1 主题（浅色 / 深色）
+
+- 面板标题栏的 ☀️/🌙 按钮循环切换：**自动（跟随系统）→ 浅色 → 深色**，选择持久化；油猴菜单里也有「切换主题」。
+- 实现方式：所有颜色收在一层 CSS 变量里（`.root` 定义浅色，`.root[data-theme=dark]` 覆盖），组件只引用 `var(--fg)` / `var(--card)` / `var(--accent)`…，因此**不会再出现"某条规则写死浅色背景、深色模式下白底白字"**。
+- 同时设置 `color-scheme: light|dark`，让原生 `<select>` 下拉、滚动条也跟着变深。
+- 关键元素对比度实测（WCAG AA 阈值 4.5）：浅色 4.9~15.8，深色 5.7~14.2；`test/harness.html` 里有一条回归用例把它钉住。
+
 ## 5. 触发方式
 
 - **面板粘贴**：一行一个 URL，支持批量；`{index}`/`{total}` 会自动编号
@@ -102,14 +113,14 @@
 三层，全部可自动化（`agent-browser` 实操验证过）：
 
 ```bash
-./test/run-harness.sh          # modern + legacy 两种垫片模式，17 用例 ×2
+./test/run-harness.sh          # modern + legacy 两种垫片模式，18 用例 ×2
 ```
 
 ### 6.1 纯函数 + GM 垫片（`test/harness.html` + `test/gm-shim.js`）
 
 - `test/server.py`：可验证的下载端点。文件内容按 offset 确定性生成（64 KiB 平铺块），所以**任意 Range 拼接结果与整文件一致**；`/hash?size=N` 给出期望 sha256。可模拟：支持/不支持 Range、有无 CORS、有无 `Content-Disposition`、限速、302、404、跨域（`127.0.0.2` 与 `127.0.0.1` 不同源）。
 - `test/gm-shim.js`：用页面能力模拟 `GM_download` / `GM_xmlhttpRequest` / 菜单 / 存储，并拦截 `<a download>` 取证（文件名 + 字节数 + sha256），可选阻止真实存盘。`?legacy=1` 只暴露 `GM_*` 全局，用来覆盖旧管理器的分支。
-- 17 个用例覆盖：文件名清洗、模板、CD 解析、方案矩阵、五种方案真实下载、Range 拒绝 + 自动回退、404、CORS 成功/失败、进度-速度-ETA-百分比采样（限速 6 MiB@3 MiB/s）、中途中止不落盘、native 改名、`fetch_to_file` 无手势时的可读报错、批量 `{index}/{total}`。
+- 18 个用例覆盖：文件名清洗、模板、CD 解析、方案矩阵、五种方案真实下载、Range 拒绝 + 自动回退、404、CORS 成功/失败、进度-速度-ETA-百分比采样（限速 6 MiB@3 MiB/s）、中途中止不落盘、native 改名、`fetch_to_file` 无手势时的可读报错、批量 `{index}/{total}`、**浅色/深色下 11 个关键元素的文字对比度 ≥ 4.5**。
 
 ### 6.2 真实油猴（Violentmonkey MV3 v2.50.0）
 
@@ -145,6 +156,7 @@ agent-browser --session vmt --cdp 9444 open chrome://extensions
 4. `credentials:'include'` 与 `Access-Control-Allow-Origin: *` 互斥 → 脚本内置 `omit` 回退。
 5. `showSaveFilePicker` / `a[download]` 依赖用户手势：排队或脚本触发的任务会失败，脚本会明确提示「需要用户手势窗口内立即启动」。
 6. 大文件 + 缓冲类方案会在面板上给出「建议改用 GM_download」的提示（阈值 1.5 GB）。
+7. **深色模式白底白字的典型成因**：`@media (prefers-color-scheme: dark)` 块写在基础规则**之前**，同优先级下后面的 `.row-task { background:#fafbfc }` 会把深色覆盖掉（文字色继承深色面板的浅色 → 白底白字）。v1.0.1 的修法是"深色只覆盖变量、组件统一引用变量"，从结构上避免顺序问题（`test/harness.html` 自身也踩过同一个坑，已按"媒体查询放样式表末尾"修正）。
 
 ## 8. 文件
 
@@ -152,7 +164,7 @@ agent-browser --session vmt --cdp 9444 open chrome://extensions
 multi-download.user.js      交付脚本（单文件，无依赖，1655 行）
 test/server.py              测试服务器（确定性内容 / Range / CORS / 限速 / CD）
 test/gm-shim.js             GM API 垫片（自测用，非交付物）
-test/harness.html           17 个自动化用例 + 结果面板
+test/harness.html           18 个自动化用例 + 结果面板
 test/real.html              真机页（无垫片，验证管理器注入）
 test/run-harness.sh         一键跑自测
 docs/screenshot-*.png       运行截图
