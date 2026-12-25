@@ -579,6 +579,32 @@
     __MSDL__.settings.template = oldTpl;
   });
 
+  test('GM_download：卡片改名后点「重试」用新名字', async () => {
+    __MSDL__.settings.autoFallback = false;
+    __MSDL__.settings.strategy = 'gm_download';
+    const size = 32 << 10;
+    // flaky=1：第一次 404（失败留出重试机会），第二次 200；名字带随机后缀，避免两种垫片模式共用同一台服务器时状态串味
+    const flakyName = 'flaky-rename-' + Math.random().toString(36).slice(2, 8) + '.bin';
+    const res = await __MSDL__.download({
+      url: dlUrl(ORIGIN, size, 'flaky=1', flakyName),
+      strategy: 'gm_download', name: 'old-name.bin', wait: true,
+    });
+    assert(!res.ok, '第一次应失败');
+    const sr = document.querySelector('#msdl-host').shadowRoot;
+    const row = [...sr.querySelectorAll('.row-task')].pop();
+    const input = row.querySelector('.input');
+    input.value = 'new-name.zip';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const before = S_saved().length;
+    const retry = [...row.querySelectorAll('button')].find((b) => b.textContent === '重试');
+    assert(retry, '没有重试按钮');
+    retry.click();
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'new-name.zip', '重试应使用卡片里最新的名字');
+    assertEq(rec.size, size);
+    __MSDL__.settings.autoFallback = true;
+  });
+
   test('主题：浅色/深色下关键元素对比度 ≥ 4.5', async () => {
     if (!__MSDL__.tasks().length) {
       await __MSDL__.download({ url: dlUrl(ORIGIN, 16 << 10, '', 'theme-probe.bin'), strategy: 'fetch_blob', name: 'theme-probe.bin', wait: true });

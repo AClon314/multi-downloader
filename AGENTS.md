@@ -92,6 +92,8 @@ docs/screenshot-*.png    浅色/深色截图
 
 - `createTask`：原名优先级 `opts.name`（download 属性 / alt）> `Content-Disposition` > URL 末段，**之后一律套 `applyTemplate(template, {orig})`**；`opts.name` 不是最终名，v1.1.2 之前它绕过模板，导致开着 `{name}{ext}.zip` 时点链接/钩子下载没改到名。
 - 唯一绕过模板的是任务卡片里手改名字（`t.customName` / `_userNamed`）——那是用户最终决定。
+- **`startName` 每次 `startTask` 都从 `t.name` 重算**（卡片里改过名 / 失败后点重试都取最新名字）。`gm_download` / `native` 是"发起时定名"（`canRenameLater(strategy) === false`），运行中改卡片文件名只能等重试生效，卡片 note 会给提示；其余方案在 `save` 那一刻 `resolveName()` 取名。
+- `GM_download` 的 `name` 只是给管理器的建议名：脚本不碰字节，管理器用 `chrome.downloads.download({filename})` 时生效；走 native 兜底（VM 默认无 downloads 权限）时等于页面 `<a download>`，跨域或 `Content-Disposition` 会盖掉。`gmDownload` 的 `onload` 触发 ≠ 磁盘一定按 `name` 存好（harness 的 shim 只是模拟，别当真实语义）。
 - 钩子在 `document-start` 同步装，那时 `GM_getValue` 可能还没回来：`kvSet` 会把设置镜像到 localStorage（`lsStore`），启动时先读镜像里的 template/strategy/hooks/takeover*/autoFallback/stallMs/theme，`init()` 再以 GM 值为准覆盖。
 - toast / note 用全角冒号括注，如 `已接管下载：name.exe（window.open）`。
 
@@ -115,6 +117,7 @@ docs/screenshot-*.png    浅色/深色截图
 | 参数 | `ranges=0` 禁用 Range；`cd=1` 返回 `Content-Disposition`（RFC 5987 + 中文）；`cors=1` 返回 ACAO `*` + expose；`rate=<B/s>` 限速；`type=<mime>` |
 | `/hash?size=N` | 该大小文件的 sha256（断言用） |
 | `/hang` | 发完头就不发 body（测看门狗） |
+| `flaky=1` | 同名同大小第一次 404、之后 200（测「改名后重试」） |
 | `/404`、`/redirect`、`/userscript/*`、`/test/*` | — |
 | 跨域 | 用 `127.0.0.2:8765` 当另一源（`0.0.0.0` 绑定） |
 

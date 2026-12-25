@@ -47,7 +47,8 @@
 ### 改名
 
 - **模板对所有来源的名字都生效**：页面 `download` 属性、服务器 `Content-Disposition`、链接/媒体地址末段（没设模板时等于原名）。例如模板 `{name}{ext}.zip`：原名 `report.pdf` → `report.pdf.zip`，原名 `note.txt` → `note.txt.zip`。
-- 只想给这一个任务定死名字：直接改任务卡片上的文件名框（保存那一刻生效，不再套模板；`GM_download` 例外：它开始下载时就定了名字）。或者把模板设成 `{orig}`。
+- 只想给这一个任务定死名字：直接改任务卡片上的文件名框（保存那一刻生效，不再套模板）。或者把模板设成 `{orig}`。
+- **`GM_download` 和「浏览器原生下载」不一样**：它们在**开始那一刻**就把名字交给浏览器了，之后再改卡片里的文件名要按「重试」才生效（面板会提示）。另外 `GM_download` 的 `name` 只是"建议文件名"——脚本不碰文件内容，最终叫什么由管理器的下载方式决定：Chrome 下载 API 会采纳；如果管理器走页面 `<a download>` 的兜底方式（比如 Violentmonkey 默认没给浏览器下载权限），跨域链接或服务器 `Content-Disposition` 可能把名字盖掉。
 - 文件名模板可用变量：
 
   | 变量 | 含义 |
@@ -109,6 +110,7 @@ __MSDL__.hooks.status()   // 钩子状态 + 最近请求
 - POST 表单触发的下载走浏览器原流程，不进面板
 - 「网页脚本下载」需要页面环境（Tampermonkey 可以；Violentmonkey 不行）
 - `流式写盘` 只有 Chrome/Edge 且非 https/localhost 不可用；必须点按钮后立刻开始
+- `GM_download` 名字不生效时：多半是管理器没用浏览器下载 API（见上「改名」一节），改用 `GM_xmlhttpRequest` / `fetch` / `流式写盘` 就一定是你要的名字
 
 ## 开发
 

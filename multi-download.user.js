@@ -2,7 +2,7 @@
 // @name         多方案下载器 · Multi-Strategy Downloader
 // @name:en      Multi-Strategy Downloader
 // @namespace    https://github.com/userscript/multi-downloader
-// @version      1.1.2
+// @version      1.1.3
 // @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生）+ 点击/页面函数钩子接管（a.click / window.open / form / Blob），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
 // @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
 // @author       you
@@ -31,7 +31,7 @@
   if (window.top !== window.self) return;
   if (window[NS]) return;
 
-  const VERSION = '1.1.2';
+  const VERSION = '1.1.3';
   const KB = 1024;
   const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
   const STALL_MS = 20000; // 默认看门狗：运行中 >20s 字节零增长 → 判定挂死，中止并回退（settings.stallMs 可调）
@@ -422,6 +422,11 @@
     native: ['gm_download', 'gm_xhr_blob'],
   };
 
+  /** 名字是否要等到保存那一刻才用（GM_download / 原生下载在发起时就把名字交给浏览器了） */
+  function canRenameLater(strategy) {
+    return strategy !== 'gm_download' && strategy !== 'native';
+  }
+
   function strategyAvailable(key) {
     const s = STRATEGIES[key];
     if (!s) return false;
@@ -476,7 +481,10 @@
       let handle = null;
       const details = {
         url: ctx.url,
-        name: ctx.startName, // GM_download 的文件名只能在发起时确定
+        // name 只是交给管理器/浏览器的"建议文件名"：脚本不碰文件内容，
+        // 最终名由管理器怎么下决定（chrome.downloads 的 filename 会生效；
+        // 走页面 <a download> 的 native 模式时，跨域或服务器给了 Content-Disposition 可能会被盖掉）
+        name: ctx.startName,
         saveAs: false,
         conflictAction: 'uniquify',
         headers: ctx.headers || undefined,
@@ -1062,6 +1070,9 @@
     t._stalled = false;
     t._aborts = [];
     t._ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    // GM_download / 原生下载一发起就把名字交给浏览器了，所以每次启动都取"当前"名字
+    // （任务卡片里改过名、失败后点重试，都要用最新的名字）
+    t.startName = sanitizeName(t.name, 'download');
     renderTasks();
 
     const ctx = {
@@ -1852,11 +1863,15 @@
   }
 
   function taskRow(t) {
-    const nameInput = el('input', { class: 'input', type: 'text', value: t.name, title: '文件名（可改，缓冲类方案会在保存时使用最新名字）' });
+    const nameInput = el('input', { class: 'input', type: 'text', value: t.name, title: '文件名：直接改。一般方案在保存时用最新名字；GM_download / 原生下载在开始时就定名，改完要重试才生效' });
     nameInput.addEventListener('input', () => {
       t.name = nameInput.value;
       t.customName = true;
       t._userNamed = true;
+      if (t.status === 'running' && !canRenameLater(t.strategy)) {
+        t.note = STRATEGIES[t.strategy].short + ' 发起时就把名字交给浏览器了，新名字要「重试」才生效';
+        paintTask(t);
+      }
     });
     nameInput.addEventListener('blur', () => {
       t.name = nameInput.value = sanitizeName(nameInput.value, t.origName);

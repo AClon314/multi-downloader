@@ -28,6 +28,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FLAKY = {}  # name -> 已失败的次数（flaky=1：第一次 404，之后正常，用于测"改名后重试"）
 BLOCK = bytes(((i * 31 + (i >> 8) * 17 + 12345) & 0xFF) for i in range(65536))
 BLOCK_LEN = len(BLOCK)
 
@@ -187,6 +188,14 @@ class Handler(BaseHTTPRequestHandler):
         rate = int(q.get("rate", ["0"])[0])
         ctype = q.get("type", ["application/octet-stream"])[0]
 
+        if q.get("flaky", ["0"])[0] == "1":
+            key = name + ":" + str(size)
+            if not FLAKY.get(key):
+                FLAKY[key] = 1
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         start, end = 0, size - 1
         partial = False
         rng = self.headers.get("Range")
