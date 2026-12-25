@@ -87,6 +87,12 @@ docs/screenshot-*.png    浅色/深色截图
 - 说话给人听：不用「monkey patch」「DOM」「隔离世界」这类词做按钮文案。开关名 = 动作结果（「点击下载就接管」「图片/视频也接管」「网页脚本下载」「失败自动换方案」）。
 - 「点击下载就接管」= 用户点链接时接管（DOM 层，所有管理器有效）；「网页脚本下载」= 接管 JS 调 `window.open`/`a.click`/表单/Blob（需页面环境）。两处帮助折叠里各有一段解释这个区别，改文案时保持。
 - 策略的 `good` / `bad` 都是一句话、逗号/分号分句；`label` 带上代价或前提（如「推荐，直接落盘」「Chrome 另存为」）。`why`、`resume` 字段已删除（没处用）。
+
+## 文件名模板
+
+- `createTask`：原名优先级 `opts.name`（download 属性 / alt）> `Content-Disposition` > URL 末段，**之后一律套 `applyTemplate(template, {orig})`**；`opts.name` 不是最终名，v1.1.2 之前它绕过模板，导致开着 `{name}{ext}.zip` 时点链接/钩子下载没改到名。
+- 唯一绕过模板的是任务卡片里手改名字（`t.customName` / `_userNamed`）——那是用户最终决定。
+- 钩子在 `document-start` 同步装，那时 `GM_getValue` 可能还没回来：`kvSet` 会把设置镜像到 localStorage（`lsStore`），启动时先读镜像里的 template/strategy/hooks/takeover*/autoFallback/stallMs/theme，`init()` 再以 GM 值为准覆盖。
 - toast / note 用全角冒号括注，如 `已接管下载：name.exe（window.open）`。
 
 ## 测试

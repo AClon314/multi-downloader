@@ -2,7 +2,7 @@
 // @name         多方案下载器 · Multi-Strategy Downloader
 // @name:en      Multi-Strategy Downloader
 // @namespace    https://github.com/userscript/multi-downloader
-// @version      1.1.1
+// @version      1.1.2
 // @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生）+ 点击/页面函数钩子接管（a.click / window.open / form / Blob），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
 // @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
 // @author       you
@@ -31,7 +31,7 @@
   if (window.top !== window.self) return;
   if (window[NS]) return;
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
   const KB = 1024;
   const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
   const STALL_MS = 20000; // 默认看门狗：运行中 >20s 字节零增长 → 判定挂死，中止并回退（settings.stallMs 可调）
@@ -108,13 +108,12 @@
     }
   }
   async function kvSet(key, value) {
-    if (!GMAPI.setValue) return lsStore.set(key, value);
+    lsStore.set(key, value); // 同步镜像：钩子在 document-start 触发时还读不到 GM 异步值
+    if (!GMAPI.setValue) return;
     try {
       const r = GMAPI.setValue(key, value);
       if (r && typeof r.then === 'function') await r;
-    } catch (_) {
-      lsStore.set(key, value);
-    }
+    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
@@ -953,15 +952,16 @@
     const blob = opts.blob || null;
     if (!url && !blob) throw new Error('缺少 URL');
     const strategy = STRATEGIES[opts.strategy] ? opts.strategy : settings.strategy;
+    // 原名优先级：显式传入（download 属性 / alt）> Content-Disposition > URL 末段
+    // 注意：名字最终一律走模板（{name}{ext}.zip 之类才不会被 download 属性顶掉）；
+    // 想完全自己定名，就在任务卡片里改文件名（customName 会绕过模板）。
     const orig = sanitizeName(
       opts.name || parseContentDisposition(opts.contentDisposition) || (url ? basenameFromUrl(url) : 'download'),
       'download'
     );
-    const name = opts.name
-      ? sanitizeName(opts.name, 'download')
-      : applyTemplate(opts.template != null ? opts.template : settings.template, {
-          url, orig, strategy, index: opts.index, totalItems: opts.totalItems,
-        });
+    const name = applyTemplate(opts.template != null ? opts.template : settings.template, {
+      url, orig, strategy, index: opts.index, totalItems: opts.totalItems,
+    });
     const t = {
       id: ++taskSeq,
       url,
@@ -2133,6 +2133,13 @@
   }
 
   // 钩子必须同步挂上（document-start），早于页面脚本缓存原生引用；UI/设置等 DOM 就绪后再建
+  try {
+    // 此时 GM_getValue 可能是异步的，先读 localStorage 镜像（页面一开始就触发的下载也能用对模板/开关）
+    for (const k of ['template', 'strategy', 'hooks', 'takeoverClick', 'takeoverMedia', 'autoFallback', 'stallMs', 'theme']) {
+      const v = lsStore.get(k, undefined);
+      if (v !== undefined && typeof v === typeof settings[k]) settings[k] = v;
+    }
+  } catch (_) {}
   try { HOOKS.install(); } catch (_) {}
   whenReady(init);
 })();

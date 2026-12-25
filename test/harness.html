@@ -535,6 +535,50 @@
     assert(t.status === 'error' || t.status === 'aborted', '任务应结束而不是一直转圈：' + t.status);
   });
 
+  test('文件名模板：对页面给的名字（download 属性 / CD / 钩子）也生效', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    const size = 12 << 10;
+    const tpl = '{name}{ext}.zip';
+
+    // 1) API 传 name + 模板
+    let before = S_saved().length;
+    let res = await __MSDL__.download({ url: dlUrl(ORIGIN, size, '', 'report.pdf'), strategy: 'fetch_blob', name: 'report.pdf', template: tpl, wait: true });
+    assert(res.ok, '下载失败：' + (res.error || ''));
+    let rec = await waitRec(before);
+    assertEq(rec.name, 'report.pdf.zip', '显式 name 也要套模板');
+
+    // 2) 点击接管：链接带 download 属性
+    const oldTpl = __MSDL__.settings.template;
+    __MSDL__.settings.template = tpl;
+    before = S_saved().length;
+    const a = mkAnchor(dlUrl(ORIGIN, size, '', 'data.csv'), 'data.csv');
+    const ev = clickEvent(a);
+    a.remove();
+    assert(ev.defaultPrevented, '点击应被接管');
+    rec = await waitRec(before);
+    assertEq(rec.name, 'data.csv.zip', 'download 属性名也要套模板');
+
+    // 3) 页面钩子：a.click + download 属性
+    before = S_saved().length;
+    const a2 = document.createElement('a');
+    a2.href = dlUrl(ORIGIN, size, '', 'hook.bin');
+    a2.download = 'hook.bin';
+    document.body.appendChild(a2);
+    a2.click();
+    a2.remove();
+    rec = await waitRec(before);
+    assertEq(rec.name, 'hook.bin.zip', '钩子拿到的名字也要套模板');
+
+    // 4) 没给 name 时 URL 名套模板
+    before = S_saved().length;
+    res = await __MSDL__.download({ url: dlUrl(ORIGIN, size, '', 'note.txt'), strategy: 'fetch_blob', template: tpl, wait: true });
+    assert(res.ok);
+    rec = await waitRec(before);
+    assertEq(rec.name, 'note.txt.zip');
+
+    __MSDL__.settings.template = oldTpl;
+  });
+
   test('主题：浅色/深色下关键元素对比度 ≥ 4.5', async () => {
     if (!__MSDL__.tasks().length) {
       await __MSDL__.download({ url: dlUrl(ORIGIN, 16 << 10, '', 'theme-probe.bin'), strategy: 'fetch_blob', name: 'theme-probe.bin', wait: true });
