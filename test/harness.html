@@ -293,14 +293,229 @@
 
   test('多 URL 批量 + {index}/{total} 模板', async () => {
     const list = [dlUrl(ORIGIN, 64 << 10, '', 'sample.bin'), dlUrl(ORIGIN, 96 << 10, '', 'sample.bin')];
+    const beforeSaved = S_saved().length;
     const created = __MSDL__.add(list, { template: 'batch-{index}of{total}-{name}{ext}' });
     assertEq(created.length, 2, '应创建 2 个任务');
     for (const t of created) await t.done;
+    await waitFor(() => S_saved().length >= beforeSaved + 2, 6000);
     const recs = S_saved().slice(-2);
     await Promise.all(recs.map((r) => waitFor(() => r.done, 6000)));
     // 并发完成顺序不保证，按文件名集合断言
     assertEq(recs.map((r) => r.name).sort().join(','), 'batch-1of2-sample.bin,batch-2of2-sample.bin');
     assertEq(recs.reduce((a, r) => a + r.size, 0), (64 << 10) + (96 << 10));
+  });
+
+  // ---- 点击接管 & 页面函数钩子 -------------------------------------------
+  function clickEvent(el, opts) {
+    const ev = new MouseEvent('click', Object.assign({ bubbles: true, cancelable: true, button: 0, view: window }, opts || {}));
+    el.dispatchEvent(ev);
+    return ev;
+  }
+  function mkAnchor(href, downloadName) {
+    const a = document.createElement('a');
+    a.href = href;
+    if (downloadName != null) a.download = downloadName;
+    a.textContent = 'x';
+    document.body.appendChild(a);
+    return a;
+  }
+  async function waitRec(afterCount, timeout = 8000) {
+    await waitFor(() => S_saved().length > afterCount, timeout);
+    const rec = S_saved()[S_saved().length - 1];
+    await waitFor(() => rec.done, timeout);
+    return rec;
+  }
+
+  test('点击接管：普通左键点下载链接（无需 Alt）', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    const size = 64 << 10;
+    const before = S_saved().length;
+    const a = mkAnchor(dlUrl(ORIGIN, size, '', 'plain-click.bin'), 'plain-click.bin');
+    const ev = clickEvent(a);
+    a.remove();
+    assert(ev.defaultPrevented, 'click 应被接管并 preventDefault');
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'plain-click.bin');
+    assertEq(rec.size, size);
+    assertEq(rec.sha256, await shaOf(size));
+    const t = __MSDL__.tasks().slice(-1)[0];
+    assertEq(t.status, 'done');
+  });
+
+  test('点击接管：Ctrl+点击仍放行给浏览器', async () => {
+    const before = __MSDL__.tasks().length;
+    const a = mkAnchor(dlUrl(ORIGIN, 32 << 10, '', 'ctrl-click.bin'), 'ctrl-click.bin');
+    let guardHit = false;
+    const guard = (ev) => { if (ev.target === a) { guardHit = true; ev.preventDefault(); } };
+    window.addEventListener('click', guard, true); // 注册在脚本之后：脚本没拦才会轮到它
+    clickEvent(a, { ctrlKey: true });
+    window.removeEventListener('click', guard, true);
+    a.remove();
+    assert(guardHit, 'Ctrl+点击应放行');
+    assertEq(__MSDL__.tasks().length, before, '不应创建任务');
+  });
+
+  test('点击接管：媒体默认需 Alt，开启「媒体也直接接管」后裸点即接管', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    const size = 16 << 10;
+    const img = document.createElement('img');
+    img.src = dlUrl(ORIGIN, size, '', 'pic.png');
+    img.alt = '裸点图片';
+    document.body.appendChild(img);
+    // 默认（takeoverMedia=false）：裸点放行
+    let guardHit = false;
+    const guard = (ev) => { guardHit = true; ev.preventDefault(); };
+    window.addEventListener('click', guard, true);
+    clickEvent(img);
+    window.removeEventListener('click', guard, true);
+    assert(guardHit, '媒体裸点默认应放行');
+    // Alt+点击：接管
+    let before = S_saved().length;
+    const evAlt = clickEvent(img, { altKey: true });
+    assert(evAlt.defaultPrevented, 'Alt+点击应接管');
+    let rec = await waitRec(before);
+    assertEq(rec.size, size);
+    assertEq(rec.name, '裸点图片', '取 alt 作为文件名');
+    // 打开「媒体也直接接管」：裸点接管
+    __MSDL__.settings.takeoverMedia = true;
+    before = S_saved().length;
+    const ev = clickEvent(img);
+    __MSDL__.settings.takeoverMedia = false;
+    img.remove();
+    assert(ev.defaultPrevented, '开启后裸点应接管');
+    const rec2 = await waitRec(before);
+    assertEq(rec2.size, size);
+  });
+
+  test('页面钩子：a.click() + createObjectURL(Blob) → Blob 直存', async () => {
+    const bytes = new Uint8Array(4096);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7 + 3) & 255;
+    const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const blob = new Blob([bytes], { type: 'application/x-msdl-test' });
+    const url = URL.createObjectURL(blob);
+    const c0 = __MSDL__.hooks.status().counts;
+    const before = S_saved().length;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'hook-blob.bin';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    assert(__MSDL__.hooks.status().counts.blobSave > c0.blobSave, '应走 Blob 直存分支（blobSave 计数）');
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'hook-blob.bin');
+    assertEq(rec.size, 4096);
+    assertEq(rec.sha256, sha, 'Blob 内容一致');
+    const t = __MSDL__.tasks().slice(-1)[0];
+    assertEq(t.via, 'a.click');
+    assertEq(t.status, 'done');
+  });
+
+  test('页面钩子：a.click() 普通文件 URL（无 download 属性但有文件扩展名）', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    const size = 20 << 10;
+    const before = S_saved().length;
+    const a = document.createElement('a');
+    a.href = dlUrl(ORIGIN, size, '', 'no-attr-file.zip');
+    document.body.appendChild(a);
+    a.click(); // 无 download 属性，但路径 .zip → 也要接管
+    a.remove();
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'no-attr-file.zip');
+    assertEq(rec.sha256, await shaOf(size));
+  });
+
+  test('页面钩子：window.open(跨域 .exe) 接管并返回 null', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    __MSDL__.settings.autoFallback = true;
+    const size = 96 << 10;
+    const before = S_saved().length;
+    const ret = window.open(dlUrl(ALT_ORIGIN, size, 'cors=1', 'setup.exe'));
+    assertEq(ret, null, '接管后应返回 null 吞掉弹窗');
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'setup.exe');
+    assertEq(rec.size, size);
+    assertEq(rec.sha256, await shaOf(size));
+    const t = __MSDL__.tasks().slice(-1)[0];
+    assertEq(t.via, 'window.open');
+  });
+
+  test('页面钩子：GET form.submit() 接管（带表单参数）', async () => {
+    __MSDL__.settings.strategy = 'fetch_blob';
+    const size = 48 << 10;
+    const before = S_saved().length;
+    const f = document.createElement('form');
+    f.method = 'get';
+    f.action = dlUrl(ORIGIN, size, '', 'form-dl.zip');
+    const i1 = document.createElement('input');
+    i1.name = 'token'; i1.value = 'abc 123';
+    const i2 = document.createElement('input');
+    i2.name = 'v'; i2.value = '2';
+    f.append(i1, i2);
+    document.body.appendChild(f);
+    const c0 = __MSDL__.hooks.status().counts.form;
+    f.submit();
+    f.remove();
+    assert(__MSDL__.hooks.status().counts.form > c0, 'form.submit 应被接管');
+    const rec = await waitRec(before);
+    assertEq(rec.name, 'form-dl.zip');
+    assertEq(rec.size, size);
+    const t = __MSDL__.tasks().slice(-1)[0];
+    assertEq(t.via, 'form.submit');
+    assert(/[?&]token=abc/.test(t.url), '应带上表单参数：' + t.url);
+    assert(/[?&]v=2/.test(t.url), '应带上表单参数：' + t.url);
+  });
+
+  test('页面钩子：fetch / XHR 被记录（不改响应）', async () => {
+    const tag = 'msdl' + Date.now();
+    const txt = await (await fetch('/hash?size=1024&tag=' + tag)).text();
+    assert(/^[0-9a-f]{64}$/.test(txt.trim()), 'fetch 响应未被破坏');
+    await new Promise((res, rej) => {
+      const x = new XMLHttpRequest();
+      x.open('GET', '/hash?size=2048&tag=' + tag);
+      x.onload = res; x.onerror = rej;
+      x.send();
+    });
+    const st = __MSDL__.hooks.status();
+    assert(st.installed, '钩子已安装');
+    assertEq(st.world, 'window', '垫片环境应识别为 window 世界');
+    assert(st.recent.some((r) => r.method === 'GET' && r.url.includes('size=1024&tag=' + tag)), '应记录 fetch');
+    assert(st.recent.some((r) => r.url.includes('size=2048&tag=' + tag)), '应记录 XHR');
+  });
+
+  test('页面钩子：关闭开关后不再拦截 a.click()', async () => {
+    const before = __MSDL__.tasks().length;
+    __MSDL__.settings.hooks = false;
+    const oldTake = __MSDL__.settings.takeoverClick;
+    __MSDL__.settings.takeoverClick = false; // 同时关掉点击接管，单独验证钩子开关
+    const a = mkAnchor(dlUrl(ORIGIN, 4096, '', 'hook-off.bin'), null);
+    // 关闭后 a.click 走原生 → 触发真实下载点击；用 capture 监听 preventDefault 拦住导航
+    let sawClick = false;
+    const guard = (ev) => { if (ev.target === a) { sawClick = true; ev.preventDefault(); } };
+    document.addEventListener('click', guard, true);
+    a.click();
+    document.removeEventListener('click', guard, true);
+    a.remove();
+    __MSDL__.settings.hooks = true;
+    __MSDL__.settings.takeoverClick = oldTake;
+    assert(sawClick, '关闭钩子后 a.click 应走原生点击');
+    assertEq(__MSDL__.tasks().length, before, '不应创建任务');
+  });
+
+  test('看门狗：长时间零进度 → 自动中止并回退', async () => {
+    const oldStall = __MSDL__.settings.stallMs;
+    __MSDL__.settings.stallMs = 600;
+    __MSDL__.settings.autoFallback = true;
+    __MSDL__.settings.strategy = 'gm_xhr_blob';
+    const t0 = Date.now();
+    const res = await __MSDL__.download({ url: ORIGIN + '/hang', strategy: 'gm_xhr_blob', name: 'hang.bin', wait: true });
+    const ms = Date.now() - t0;
+    __MSDL__.settings.stallMs = oldStall;
+    assert(!res.ok, '挂死的任务应最终失败');
+    assert(/无任何进度|中止/.test(res.error || ''), '错误应说明无进度超时：' + res.error);
+    assert(ms < 9000, '应在数秒内自愈结束，实际 ' + ms + 'ms');
+    const t = __MSDL__.tasks().slice(-1)[0];
+    assert(t.status === 'error' || t.status === 'aborted', '任务应结束而不是一直转圈：' + t.status);
   });
 
   test('主题：浅色/深色下关键元素对比度 ≥ 4.5', async () => {

@@ -2,8 +2,8 @@
 // @name         多方案下载器 · Multi-Strategy Downloader
 // @name:en      Multi-Strategy Downloader
 // @namespace    https://github.com/userscript/multi-downloader
-// @version      1.0.1
-// @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
+// @version      1.1.0
+// @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生）+ 点击/页面函数钩子接管（a.click / window.open / form / Blob），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
 // @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
 // @author       you
 // @match        *://*/*
@@ -14,8 +14,9 @@
 // @grant        GM_getValue
 // @grant        GM_notification
 // @grant        GM_info
+// @grant        unsafeWindow
 // @connect      *
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
@@ -30,9 +31,10 @@
   if (window.top !== window.self) return;
   if (window[NS]) return;
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.1.0';
   const KB = 1024;
   const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
+  const STALL_MS = 20000; // 默认看门狗：运行中 >20s 字节零增长 → 判定挂死，中止并回退（settings.stallMs 可调）
 
   // ---------------------------------------------------------------------------
   // 1. GM API 适配层（Tampermonkey / Violentmonkey / Userscripts 都能跑）
@@ -291,29 +293,36 @@
   // 4. 落盘工具
   // ---------------------------------------------------------------------------
   const savedUrls = new Set();
+  const OWN_ATTR = 'msdlOwn'; // 标记脚本自己创建的 <a>，钩子看到它会直接放行
   function saveBlobToDisk(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    savedUrls.add(url);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.rel = 'noopener';
-    a.style.display = 'none';
-    (document.body || document.documentElement).appendChild(a);
-    a.click();
-    a.remove();
-    // 留足时间给浏览器读取 blob，避免大文件 "失败 - 已删除"
-    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} savedUrls.delete(url); }, 5 * 60 * 1000);
+    withHooksSuppressed(() => {
+      const url = URL.createObjectURL(blob);
+      savedUrls.add(url);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      a.dataset[OWN_ATTR] = '1';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      a.remove();
+      // 留足时间给浏览器读取 blob，避免大文件 "失败 - 已删除"
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} savedUrls.delete(url); }, 5 * 60 * 1000);
+    });
   }
 
   function saveTextFallback(url, filename) {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.rel = 'noopener';
-    (document.body || document.documentElement).appendChild(a);
-    a.click();
-    a.remove();
+    withHooksSuppressed(() => {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.dataset[OWN_ATTR] = '1';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      a.remove();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -716,6 +725,223 @@
     native: st_native,
   };
 
+
+  // ---------------------------------------------------------------------------
+  // 6.5 页面下载钩子（monkey patch）
+  //   挂载点：a.click() / window.open() / form.submit()·requestSubmit()（GET）/
+  //          URL.createObjectURL·revokeObjectURL（记 Blob）/ fetch·XHR（仅记录）
+  //   需在页面世界生效（Tampermonkey 或管理器注入模式=page）；隔离世界下自动降级成 DOM 点击接管。
+  //   不拦 location.href / iframe.src / showSaveFilePicker：前两者是原生导航行为，补丁会破坏路由或报错。
+  // ---------------------------------------------------------------------------
+  const FILE_EXT = /\.(7z|zip|rar|tar|gz|tgz|bz2|xz|zst|exe|msi|msix|dmg|pkg|deb|rpm|apk|apks|aab|ipa|iso|img|bin|elf|pdf|epub|mobi|azw3?|djvu|docx?|xlsx?|pptx?|odt|ods|odp|csv|tsv|txt|md|json|xml|ya?ml|toml|ini|sql|db|mp4|mkv|avi|mov|wmv|flv|webm|m4v|mpe?g|ts|m3u8|mp3|flac|wav|m4a|aac|ogg|opus|wma|ape|jpg|jpeg|png|gif|webp|avif|bmp|tiff?|ico|psd|ai|sketch|fig|svg|ttf|otf|woff2?|torrent|jar|war|crx|xpi|vsix|whl|nupkg|pcap|dll|so|dylib)$/i;
+
+  /** 地址像不像"下载"：download 属性 / blob:、data: / http(s) 路径以文件扩展名结尾 */
+  function looksLikeDownload(url, hasDownload) {
+    if (!url) return false;
+    if (hasDownload) return true;
+    let u;
+    try { u = new URL(url, location.href); } catch (_) { return false; }
+    if (u.protocol === 'blob:' || u.protocol === 'data:') return true;
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return FILE_EXT.test(u.pathname);
+  }
+
+  const HOOKS = (function () {
+    const pageWin = (() => {
+      try { return (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window; } catch (_) { return window; }
+    })();
+    const state = {
+      installed: false,
+      world: pageWin === window ? 'window' : 'unsafeWindow',
+      counts: { aClick: 0, windowOpen: 0, form: 0, blob: 0, blobSave: 0, fetch: 0, xhr: 0 },
+      recent: [],
+      blobs: new Map(),
+      suppress: 0,
+    };
+
+    function rememberBlob(url, blob) {
+      try {
+        state.blobs.set(url, blob);
+        while (state.blobs.size > 32) state.blobs.delete(state.blobs.keys().next().value);
+      } catch (_) {}
+    }
+    function takeBlob(url) { try { return state.blobs.get(url) || null; } catch (_) { return null; } }
+
+    function record(method, url) {
+      try {
+        const abs = new URL(String(url), location.href).href;
+        if (/^(data|blob|about|javascript|chrome|moz-extension|chrome-extension):/i.test(abs)) return;
+        state.recent.push({ t: Date.now(), method: String(method || 'GET').toUpperCase(), url: abs });
+        if (state.recent.length > 100) state.recent.splice(0, state.recent.length - 100);
+      } catch (_) {}
+    }
+
+    function fetchUrl(input) {
+      try {
+        if (typeof input === 'string') return input;
+        if (input && typeof input.url === 'string') return input.url;
+        return String(input == null ? '' : input);
+      } catch (_) { return ''; }
+    }
+
+    function install() {
+      if (state.installed) return;
+      state.installed = true;
+      const P = pageWin;
+
+      // (1) a.click() —— 覆盖所有"动态建 a 再 click"的下载（含 blob:/data:）
+      try {
+        const proto = P.HTMLAnchorElement && P.HTMLAnchorElement.prototype;
+        if (proto && typeof proto.click === 'function') {
+          const orig = proto.click;
+          proto.click = function () {
+            if (state.suppress === 0 && settings.hooks && !(this.dataset && this.dataset[OWN_ATTR])) {
+              try {
+                const href = this.href || this.getAttribute('href') || '';
+                const hasDownload = this.hasAttribute('download');
+                if (href && looksLikeDownload(href, hasDownload)) {
+                  const dn = this.getAttribute('download');
+                  if (hookDownload({ url: href, name: dn || undefined, blob: takeBlob(href), via: 'a.click' })) {
+                    state.counts.aClick++;
+                    return;
+                  }
+                }
+              } catch (_) {}
+            }
+            return orig.apply(this, arguments);
+          };
+        }
+      } catch (_) {}
+
+      // (2) window.open(url) —— 跨域下载最常见入口；接管时返回 null
+      try {
+        if (typeof P.open === 'function') {
+          const origOpen = P.open;
+          P.open = function (url) {
+            if (state.suppress === 0 && settings.hooks && url) {
+              try {
+                const abs = new URL(String(url), P.document.baseURI).href;
+                if (looksLikeDownload(abs, false)) {
+                  if (hookDownload({ url: abs, blob: takeBlob(abs), via: 'window.open' })) {
+                    state.counts.windowOpen++;
+                    return null;
+                  }
+                }
+              } catch (_) {}
+            }
+            return origOpen.apply(P, arguments);
+          };
+        }
+      } catch (_) {}
+
+      // (3) form.submit() / requestSubmit()：GET 表单拼成 URL 接管；POST 表单放行（不重放 body）
+      const formUrl = (form, submitter) => {
+        try {
+          const method = String(form.getAttribute('method') || 'get').toUpperCase();
+          if (method !== 'GET') return null;
+          const action = form.getAttribute('action') || P.location.href;
+          const u = new URL(action, P.document.baseURI);
+          const fd = new FormData(form);
+          if (submitter && submitter.name) fd.append(submitter.name, submitter.value || '');
+          for (const kv of fd) if (typeof kv[1] === 'string') u.searchParams.append(kv[0], kv[1]);
+          return u.href;
+        } catch (_) { return null; }
+      };
+      const patchSubmit = (name, hasSubmitter) => {
+        const proto = P.HTMLFormElement && P.HTMLFormElement.prototype;
+        if (!proto || typeof proto[name] !== 'function') return;
+        const orig = proto[name];
+        proto[name] = function (submitter) {
+          if (state.suppress === 0 && settings.hooks) {
+            const u = formUrl(this, hasSubmitter ? submitter : null);
+            if (u && looksLikeDownload(u, false) && hookDownload({ url: u, via: 'form.' + name })) {
+              state.counts.form++;
+              return;
+            }
+          }
+          return orig.apply(this, arguments);
+        };
+      };
+      patchSubmit('submit', false);
+      patchSubmit('requestSubmit', true);
+
+      // (4) URL.createObjectURL / revokeObjectURL：记住 blob URL → Blob（改名/直存用）
+      try {
+        if (P.URL && typeof P.URL.createObjectURL === 'function') {
+          const oc = P.URL.createObjectURL;
+          P.URL.createObjectURL = function (obj) {
+            const url = oc.call(P.URL, obj);
+            try {
+              if (obj && typeof obj.size === 'number' && typeof obj.type === 'string' && typeof obj.slice === 'function') {
+                rememberBlob(url, obj);
+                state.counts.blob++;
+              }
+            } catch (_) {}
+            return url;
+          };
+          const orv = P.URL.revokeObjectURL;
+          if (typeof orv === 'function') {
+            P.URL.revokeObjectURL = function (url) {
+              try { state.blobs.delete(url); } catch (_) {}
+              return orv.call(P.URL, url);
+            };
+          }
+        }
+      } catch (_) {}
+
+      // (5) fetch / XHR：只记录地址（不碰响应，避免破坏页面；面板「扫页面媒体」/API 可查）
+      try {
+        if (typeof P.fetch === 'function') {
+          const of = P.fetch;
+          P.fetch = function (input, init) {
+            try { record((init && init.method) || (input && input.method) || 'GET', fetchUrl(input)); state.counts.fetch++; } catch (_) {}
+            return of.apply(P, arguments);
+          };
+        }
+      } catch (_) {}
+      try {
+        const xp = P.XMLHttpRequest && P.XMLHttpRequest.prototype;
+        if (xp && typeof xp.open === 'function') {
+          const xo = xp.open;
+          xp.open = function (method, url) {
+            try { record(method, url); state.counts.xhr++; } catch (_) {}
+            return xo.apply(this, arguments);
+          };
+        }
+      } catch (_) {}
+    }
+
+    return { pageWin, state, install, rememberBlob, takeBlob, record };
+  })();
+
+  /** 钩子内部动作（自己落盘/设置等）临时绕过 patch，避免自己拦自己 */
+  function withHooksSuppressed(fn) {
+    HOOKS.state.suppress++;
+    try { return fn(); } finally { HOOKS.state.suppress--; }
+  }
+
+  /** 页面钩子汇总：返回 true = 已接管，调用方应吞掉原动作；失败返回 false 放行，绝不吞下载 */
+  function hookDownload(info) {
+    if (!settings.hooks) return false;
+    try {
+      const url = info.url || '';
+      const blob = info.blob || null;
+      let strategy = settings.strategy;
+      if (!blob && /^blob:/i.test(url) && strategy !== 'fetch_blob') {
+        // 没记到 Blob 的 blob: URL：只有 fetch 能读（GM_download / GM_xhr 都不支持 blob:）
+        strategy = 'fetch_blob';
+      }
+      const t = createTask({ url, name: info.name, blob, via: info.via, strategy });
+      if (blob) HOOKS.state.counts.blobSave++;
+      // 钩子由页面脚本触发，通常无用户手势
+      startTask(t, false);
+      toast('已接管下载 [' + info.via + '] ' + (t.name || ''));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 7. 任务模型
   // ---------------------------------------------------------------------------
@@ -725,18 +951,22 @@
     strategy: 'gm_download',
     template: '{name}{ext}',
     concurrency: 4,
-    altClick: true,
+    takeoverClick: true, // 普通左键点下载类链接直接接管（无需 Alt）
+    takeoverMedia: false, // img/video/audio 上直接点也接管
+    hooks: true, // 页面下载函数钩子（a.click / window.open / form / blob）
     autoFallback: true,
     headers: '',
     theme: 'auto', // auto | light | dark
+    stallMs: STALL_MS,
   };
 
   function createTask(opts) {
     const url = String(opts.url || '').trim();
-    if (!url) throw new Error('缺少 URL');
+    const blob = opts.blob || null;
+    if (!url && !blob) throw new Error('缺少 URL');
     const strategy = STRATEGIES[opts.strategy] ? opts.strategy : settings.strategy;
     const orig = sanitizeName(
-      opts.name || parseContentDisposition(opts.contentDisposition) || basenameFromUrl(url),
+      opts.name || parseContentDisposition(opts.contentDisposition) || (url ? basenameFromUrl(url) : 'download'),
       'download'
     );
     const name = opts.name
@@ -747,6 +977,8 @@
     const t = {
       id: ++taskSeq,
       url,
+      blob,
+      via: opts.via || '',
       strategy,
       template: opts.template != null ? opts.template : settings.template,
       origName: orig,
@@ -776,11 +1008,21 @@
 
   function taskView(t) {
     return {
-      id: t.id, url: t.url, name: t.name, strategy: t.strategy, status: t.status,
+      id: t.id, url: t.url, name: t.name, strategy: t.strategy, status: t.status, via: t.via || '',
       loaded: t.loaded, total: t.total, speed: Math.round(t.speed || 0),
       eta: t.eta == null ? null : Math.round(t.eta), error: t.error, note: t.note,
       percent: pct(t.loaded, t.total),
     };
+  }
+
+  /** 看门狗：长时间零进度 → 中止该任务（让 catch 走"超时→回退/失败"分支） */
+  function stallTask(t) {
+    try { if (ui) ui.summary.dataset.stall = String((+ui.summary.dataset.stall || 0) + 1); } catch (_) {}
+    if (t._stalled) return;
+    t._stalled = true;
+    try { t._ctrl && t._ctrl.abort(); } catch (_) {}
+    for (const fn of t._aborts) { try { fn(); } catch (_) {} }
+    t._aborts = [];
   }
 
   function queue() {
@@ -827,6 +1069,9 @@
     t.endedAt = 0;
     t._lastB = 0;
     t._lastT = performance.now();
+    t._lastEventAt = Date.now();
+    t._lastGrowAt = Date.now();
+    t._stalled = false;
     t._aborts = [];
     t._ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     renderTasks();
@@ -842,7 +1087,11 @@
       handle: t.handle,
       onAbort(fn) { t._aborts.push(fn); },
       onProgress(loaded, total) {
-        if (typeof loaded === 'number' && loaded >= 0) t.loaded = loaded;
+        t._lastEventAt = Date.now();
+        if (typeof loaded === 'number' && loaded >= 0) {
+          if (loaded > t.loaded) t._lastGrowAt = Date.now();
+          t.loaded = loaded;
+        }
         if (total && total > 0) t.total = total;
         // GM_download 的 loaded 可能超过 total（重定向/压缩），保持百分比封顶
         if (t.total && t.loaded > t.total * 1.0001 && strategy !== 'gm_download') t.loaded = Math.min(t.loaded, t.total);
@@ -850,6 +1099,7 @@
       },
       onMeta(meta) {
         if (!meta) return;
+        t._lastEventAt = Date.now();
         if (meta.total && meta.total > 0) t.total = meta.total;
         if (meta.contentDisposition && !t._userNamed) {
           const cdName = parseContentDisposition(meta.contentDisposition);
@@ -868,10 +1118,33 @@
     };
 
     try {
-      let res = await runner(ctx);
+      let res;
+      if (t.blob) {
+        // 钩子从 URL.createObjectURL 拿到的 Blob：不联网，直接按当前文件名（含改名）落盘。
+        // 注意：页面世界（unsafeWindow）里的 Blob 在沙盒世界直接 createObjectURL 可能得到无效 URL，
+        // 所以先 arrayBuffer() 复制到本世界再存（Blob 本身就是内存/临时文件，代价可控）。
+        let blob = t.blob;
+        t.total = blob.size || 0;
+        try {
+          if (typeof blob.arrayBuffer === 'function') {
+            const ab = await blob.arrayBuffer();
+            blob = new Blob([ab], { type: blob.type || 'application/octet-stream' });
+            t.total = ab.byteLength;
+          }
+        } catch (_) {}
+        t.loaded = t.total;
+        t._lastB = t.loaded;
+        t._lastT = performance.now();
+        schedulePaint(t);
+        await new Promise((r) => setTimeout(r, 0));
+        saveBlobToDisk(blob, ctx.resolveName());
+        res = { saved: true, note: 'Blob 直存（钩子）' };
+      } else {
+        res = await runner(ctx);
+      }
       if (!res || !res.saved) throw new Error('下载未完成');
       t.status = 'done';
-      t.note = res.note || '';
+      t.note = (res.note || '') + (t.via ? ' · 钩子: ' + t.via : '');
       t.endedAt = Date.now();
       if (!t.total) t.total = t.loaded;
       t.loaded = Math.max(t.loaded, t.total || 0);
@@ -883,7 +1156,17 @@
       t._resolve({ ok: true, task: taskView(t) });
     } catch (e) {
       const msg = (e && e.message) || String(e);
-      if (/已中止|aborted|AbortError/.test(msg)) {
+      if (t._stalled) {
+        const sm = Math.max(0.2, (Number(settings.stallMs) || STALL_MS) / 1000) + ' 秒无任何进度/回调，已中止' + (settings.autoFallback ? '并换方案' : '');
+        if (settings.autoFallback && tryFallback(t, sm)) {
+          // 已切换
+        } else {
+          t._stalled = false;
+          fail(t, sm);
+          t._resolve({ ok: false, error: sm, task: taskView(t) });
+          queue();
+        }
+      } else if (/已中止|aborted|AbortError/.test(msg)) {
         t.status = 'aborted';
         t.error = '已中止';
         t._resolve({ ok: false, aborted: true, error: t.error });
@@ -977,20 +1260,43 @@
     pendingPaint.add(t);
     if (paintScheduled) return;
     paintScheduled = true;
-    (window.requestAnimationFrame || ((f) => setTimeout(f, 60)))(() => {
+    const flush = () => {
       paintScheduled = false;
       for (const task of pendingPaint) paintTask(task);
       pendingPaint.clear();
       updateSummary();
-    });
+    };
+    // 后台标签页 rAF 会停；有的管理器沙箱里顶层 setInterval 也不跑 → 统一用可自续的 setTimeout
+    if (document.hidden || typeof window.requestAnimationFrame !== 'function') setTimeout(flush, 60);
+    else window.requestAnimationFrame(flush);
   }
 
-  // 速度 / ETA 采样（与绘制解耦，避免事件稀疏时数字抖动）
-  setInterval(() => {
+  // 速度 / ETA 采样 + 看门狗（与绘制解耦，避免事件稀疏时数字抖动）
+  // 注意：用自续 setTimeout 而非顶层 setInterval —— 实测 Tampermonkey MV3 沙箱里
+  // 脚本顶层注册的 setInterval 回调不触发（setTimeout 正常）。
+  let tickerStarted = false;
+  function startTicker() {
+    if (tickerStarted) return;
+    tickerStarted = true;
+    const loop = () => {
+      try { tickOnce(); } catch (_) {}
+      setTimeout(loop, 400);
+    };
+    setTimeout(loop, 300);
+  }
+
+  function tickOnce() {
     const now = performance.now();
     let dirty = false;
     for (const t of tasks) {
       if (t.status !== 'running') continue;
+      // 看门狗：以"字节真的在涨"为准（有的管理器会反复发 loaded=0 的进度事件）
+      const stallMs = Math.max(200, Number(settings.stallMs) || STALL_MS);
+      const noGrowMs = Date.now() - (t._lastGrowAt || t.startedAt);
+      if ((t.loaded === 0 && noGrowMs > stallMs) || noGrowMs > stallMs * 3) {
+        stallTask(t);
+        continue;
+      }
       const dt = (now - t._lastT) / 1000;
       if (dt < 0.4) continue;
       const inst = Math.max(0, (t.loaded - t._lastB) / dt);
@@ -1002,7 +1308,7 @@
       paintTask(t);
     }
     if (dirty) updateSummary();
-  }, 400);
+  }
 
   // ---------------------------------------------------------------------------
   // 9. UI（Shadow DOM，避免站点 CSS 污染；样式用 adoptedStyleSheets 绕开部分 CSP）
@@ -1228,7 +1534,9 @@
     for (const n of [1, 2, 3, 4, 6, 8]) concurrencySelect.appendChild(el('option', { value: String(n), text: n + ' 路' }));
     const headerInput = el('input', { class: 'input mono', type: 'text', placeholder: 'X-Token: abc（可选，每行一个）' });
     const urlArea = el('textarea', { class: 'textarea', placeholder: '粘贴直链，一行一个；也支持拖拽链接/图片/视频到面板' });
-    const altClickBox = el('input', { type: 'checkbox' });
+    const takeoverBox = el('input', { type: 'checkbox' });
+    const mediaBox = el('input', { type: 'checkbox' });
+    const hooksBox = el('input', { type: 'checkbox' });
     const autoFallbackBox = el('input', { type: 'checkbox' });
 
     const addBtn = el('button', { class: 'btn primary', text: '添加并下载' });
@@ -1242,6 +1550,12 @@
 
     const help = el('details', { class: 'help' }, [
       el('summary', { text: '各方案适用 / 不适用场景（点击展开）' }),
+      el('p', { class: 'desc' }, [document.createTextNode(
+        '点击接管：左键点下载类链接（download 属性 / blob:、data: / 路径以 .zip .exe .pdf… 结尾）直接接管，无需按键；' +
+        'Ctrl/Cmd/Shift+点击仍交给浏览器（开新标签）。媒体默认需 Alt+点击，勾「媒体也直接接管」后可裸点。' +
+        '页面钩子（a.click / window.open / GET form / createObjectURL）需运行在页面世界（Tampermonkey 或管理器「注入模式=page」），' +
+        '隔离世界下自动降级；POST form、location.href、iframe.src、showSaveFilePicker 不拦（浏览器原生行为，拦了会破坏页面）。'
+      )]),
       el(
         'div',
         {},
@@ -1269,8 +1583,10 @@
           el('label', { class: 'field' }, [document.createTextNode('分片连接数（Range 方案）'), concurrencySelect]),
           el('label', { class: 'field' }, [document.createTextNode('额外请求头')]), headerInput],
         ),
-        el('div', { class: 'row' }, [
-          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer' }, [altClickBox, document.createTextNode('Alt+点击链接/媒体接管下载')]),
+        el('div', { class: 'row', style: 'gap:6px 12px' }, [
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '不带任何按键，点下载类链接（有 download 属性 / blob:、data: / 以 .zip .exe .pdf 等结尾）直接由本脚本接管' }, [takeoverBox, document.createTextNode('点击即接管下载')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: 'img / video / audio 上直接点也接管（默认只接管链接，媒体需 Alt+点击）' }, [mediaBox, document.createTextNode('媒体也直接接管')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: 'monkey patch：a.click() / window.open() / form.submit()·requestSubmit() / URL.createObjectURL / fetch·XHR 记录' }, [hooksBox, document.createTextNode('拦截页面下载函数')]),
           el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer' }, [autoFallbackBox, document.createTextNode('失败自动换方案')]),
         ]),
         urlArea,
@@ -1290,7 +1606,7 @@
     ui = {
       host, root: wrap, panel, launcher, badge, tasksBox, summary, themeBtn,
       strategySelect, tplInput, concurrencySelect, headerInput, urlArea,
-      altClickBox, autoFallbackBox,
+      takeoverBox, mediaBox, hooksBox, autoFallbackBox,
     };
 
     // ---- 事件绑定 ----
@@ -1311,9 +1627,17 @@
       settings.headers = headerInput.value;
       kvSet('headers', settings.headers);
     });
-    altClickBox.addEventListener('change', () => {
-      settings.altClick = altClickBox.checked;
-      kvSet('altClick', settings.altClick);
+    takeoverBox.addEventListener('change', () => {
+      settings.takeoverClick = takeoverBox.checked;
+      kvSet('takeoverClick', settings.takeoverClick);
+    });
+    mediaBox.addEventListener('change', () => {
+      settings.takeoverMedia = mediaBox.checked;
+      kvSet('takeoverMedia', settings.takeoverMedia);
+    });
+    hooksBox.addEventListener('change', () => {
+      settings.hooks = hooksBox.checked;
+      kvSet('hooks', settings.hooks);
     });
     autoFallbackBox.addEventListener('change', () => {
       settings.autoFallback = autoFallbackBox.checked;
@@ -1371,16 +1695,25 @@
       addUrls(clean, 'gesture');
     });
 
-    // Alt+点击接管
-    document.addEventListener(
+    // 点击接管（window 捕获阶段：早于页面自己的 click/document 监听，且可用 stopPropagation 阻断页面处理器）
+    window.addEventListener(
       'click',
       (e) => {
-        if (!settings.altClick || !e.altKey || e.button !== 0) return;
-        const url = mediaUrlFromEvent(e);
-        if (!url) return;
+        if (e.button !== 0) return;
+        if (HOOKS.state.suppress > 0) return; // 脚本自己落盘的 <a> 点击
+        if (e.ctrlKey || e.metaKey || e.shiftKey) return; // 让浏览器开新标签/新窗口
+        if (ui && e.composedPath && e.composedPath().includes(ui.host)) return; // 面板自己的点击
+        const hit = clickInfo(e);
+        if (!hit) return;
+        let take = false;
+        if (e.altKey) take = true; // Alt+点击：任意链接 / 媒体都接管
+        else if (hit.isAnchor) take = settings.takeoverClick && looksLikeDownload(hit.url, hit.hasDownload);
+        else if (hit.isMedia) take = settings.takeoverMedia;
+        if (!take) return;
         e.preventDefault();
         e.stopPropagation();
-        addUrls([url], 'gesture', e.target && e.target.alt ? { name: e.target.alt } : undefined);
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+        addUrls([hit.url], 'gesture', hit.name ? { name: hit.name } : undefined);
       },
       true
     );
@@ -1399,7 +1732,9 @@
     ui.tplInput.value = settings.template;
     ui.concurrencySelect.value = String(settings.concurrency);
     ui.headerInput.value = settings.headers || '';
-    ui.altClickBox.checked = !!settings.altClick;
+    ui.takeoverBox.checked = !!settings.takeoverClick;
+    ui.mediaBox.checked = !!settings.takeoverMedia;
+    ui.hooksBox.checked = !!settings.hooks;
     ui.autoFallbackBox.checked = !!settings.autoFallback;
     applyTheme();
   }
@@ -1450,14 +1785,34 @@
     setTimeout(() => t.remove(), 2400);
   }
 
-  function mediaUrlFromEvent(e) {
+  /** 从点击事件向上找最近的链接 / 媒体，返回 {url, isAnchor, isMedia, hasDownload, name} */
+  function clickInfo(e) {
     let n = e.target;
+    let anchor = null, media = null;
     while (n && n.nodeType === 1) {
-      if (n.tagName === 'A' && n.href) return n.href;
-      if (n.tagName === 'IMG' && n.currentSrc) return n.currentSrc;
-      if ((n.tagName === 'VIDEO' || n.tagName === 'AUDIO') && (n.currentSrc || n.src)) return n.currentSrc || n.src;
-      if (n.tagName === 'SOURCE' && n.src) return n.src;
+      if (!anchor && n.tagName === 'A' && (n.getAttribute('href') != null)) anchor = n;
+      if (!media && (n.tagName === 'IMG' || n.tagName === 'VIDEO' || n.tagName === 'AUDIO')) media = n;
+      if (anchor && media) break;
       n = n.parentElement;
+    }
+    if (anchor) {
+      if (anchor.dataset && anchor.dataset[OWN_ATTR]) return null; // 脚本/管理器内部落盘的动画锚点
+      const url = anchor.href || anchor.getAttribute('href') || '';
+      if (!url) return null;
+      const dn = anchor.getAttribute('download');
+      const alt = (media && (media.getAttribute('alt') || media.getAttribute('title'))) || anchor.title || '';
+      return { url, isAnchor: true, isMedia: !!media, hasDownload: dn != null, name: dn || alt || undefined };
+    }
+    if (media) {
+      let url = '';
+      if (media.tagName === 'IMG') url = media.currentSrc || media.src || '';
+      else url = media.currentSrc || media.src || media.getAttribute('src') || '';
+      if (!url) {
+        const src = media.querySelector && media.querySelector('source[src]');
+        if (src) url = src.src || '';
+      }
+      if (!url) return null;
+      return { url, isAnchor: false, isMedia: true, hasDownload: false, name: media.getAttribute('alt') || undefined };
     }
     return null;
   }
@@ -1692,10 +2047,13 @@
         strategy: await kvGet('strategy', settings.strategy),
         template: await kvGet('template', settings.template),
         concurrency: await kvGet('concurrency', settings.concurrency),
-        altClick: await kvGet('altClick', settings.altClick),
+        takeoverClick: await kvGet('takeoverClick', await kvGet('altClick', settings.takeoverClick)),
+        takeoverMedia: await kvGet('takeoverMedia', settings.takeoverMedia),
+        hooks: await kvGet('hooks', settings.hooks),
         autoFallback: await kvGet('autoFallback', settings.autoFallback),
         headers: await kvGet('headers', settings.headers),
         theme: await kvGet('theme', settings.theme),
+        stallMs: await kvGet('stallMs', settings.stallMs),
       };
       Object.assign(settings, stored);
       if (!STRATEGIES[settings.strategy] || !strategyAvailable(settings.strategy)) {
@@ -1704,6 +2062,7 @@
     } catch (_) {}
 
     buildUI();
+    startTicker();
 
     if (GMAPI.registerMenu) {
       try {
@@ -1715,11 +2074,17 @@
           } catch (e) { toast('剪贴板读取被拒绝'); }
         });
         GMAPI.registerMenu('切换主题（自动 / 浅色 / 深色）', () => cycleTheme());
-        GMAPI.registerMenu('切换 Alt+点击接管（当前：' + (settings.altClick ? '开' : '关') + '）', () => {
-          settings.altClick = !settings.altClick;
-          kvSet('altClick', settings.altClick);
+        GMAPI.registerMenu('切换点击即接管下载（当前：' + (settings.takeoverClick ? '开' : '关') + '）', () => {
+          settings.takeoverClick = !settings.takeoverClick;
+          kvSet('takeoverClick', settings.takeoverClick);
           if (ui) applySettingsToUI();
-          toast('Alt+点击接管：' + (settings.altClick ? '已开启' : '已关闭'));
+          toast('点击即接管下载：' + (settings.takeoverClick ? '已开启' : '已关闭'));
+        });
+        GMAPI.registerMenu('切换页面下载函数钩子（当前：' + (settings.hooks ? '开' : '关') + '）', () => {
+          settings.hooks = !settings.hooks;
+          kvSet('hooks', settings.hooks);
+          if (ui) applySettingsToUI();
+          toast('页面下载函数钩子：' + (settings.hooks ? '已开启' : '已关闭'));
         });
       } catch (_) {}
     }
@@ -1740,6 +2105,16 @@
       clear: () => { tasks.length = 0; renderTasks(); },
       openPanel: () => togglePanel(true),
       closePanel: () => togglePanel(false),
+      hooks: {
+        status: () => ({
+          installed: HOOKS.state.installed,
+          world: HOOKS.state.world,
+          enabled: !!settings.hooks,
+          counts: Object.assign({}, HOOKS.state.counts),
+          recent: HOOKS.state.recent.slice(-30),
+          blobs: HOOKS.state.blobs.size,
+        }),
+      },
       setTheme: (t) => { settings.theme = ['auto', 'light', 'dark'].includes(t) ? t : 'auto'; applyTheme(); kvSet('theme', settings.theme); return settings.theme; },
       currentTheme: () => (ui ? ui.root.dataset.theme : effectiveTheme()),
       settings,
@@ -1749,9 +2124,12 @@
     try { window[NS] = window.__MSDL__; } catch (_) {}
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init, { once: true });
-  } else {
-    init();
+  function whenReady(fn) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
+    else fn();
   }
+
+  // 钩子必须同步挂上（document-start），早于页面脚本缓存原生引用；UI/设置等 DOM 就绪后再建
+  try { HOOKS.install(); } catch (_) {}
+  whenReady(init);
 })();

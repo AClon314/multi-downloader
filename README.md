@@ -1,6 +1,6 @@
 # 多方案下载器 · Multi-Strategy Downloader
 
-一个单文件油猴脚本（Tampermonkey / Violentmonkey 均可）：**同一份 UI、六种下载方案可切换**，支持**重命名**（模板 + 行内实时改名）与**实时进度**（百分比 / 已下载-总量 / 速度 / ETA），失败可自动换方案重试。
+一个单文件油猴脚本（Tampermonkey / Violentmonkey 均可）：**同一份 UI、六种下载方案可切换**，支持**重命名**（模板 + 行内实时改名）、**实时进度**（百分比 / 已下载-总量 / 速度 / ETA）与**自动接管**（点击链接 / `window.open` / `a.click` / GET form / Blob），失败自动换方案。
 
 **浅色 / 深色**双主题（默认跟随系统，也可在面板里锁定）。
 
@@ -108,19 +108,61 @@
 
 设置（方案、模板、分片数、额外请求头、Alt+接管、自动回退）持久化在 `GM_setValue`（无则 localStorage）。
 
+## 5.1 点击接管 & 页面下载函数钩子（v1.1.0）
+
+### 点击接管（DOM 层，任何管理器/隔离世界都有效）
+
+| 操作 | 行为 |
+|---|---|
+| **普通左键点下载类链接** | 直接接管，**不需要按 Alt**（有 `download` 属性 / `blob:`、`data:` / 路径以 `.zip .exe .pdf .mp4 …` 等结尾） |
+| Ctrl / Cmd / Shift + 点击 | 放行给浏览器（开新标签、新窗口） |
+| Alt + 点击任意链接 / 图片 / 视频 | 一律接管（作为"临时强制接管"保留） |
+| 点图片/视频本体 | 默认放行；勾选「媒体也直接接管」后裸点也接管（默认不勾，避免把正常的看图/播放点坏） |
+| 面板内点击 | 忽略（`composedPath()` 含面板宿主） |
+
+`clickInfo()` 向上找最近的 `<a>` 或 `img/video/audio`，文件名取 `download` 属性 → `alt`/`title` → URL 末段，再套模板。
+
+### 页面函数钩子（monkey patch，需页面世界生效）
+
+`@run-at document-start` + `unsafeWindow`，在页面脚本缓存原生引用之前打补丁：
+
+| 钩子 | 行为 |
+|---|---|
+| `HTMLAnchorElement.prototype.click` | 动态建 `<a>` 再 `.click()` 的下载（含 blob URL）→ 丢进多方案管道 |
+| `window.open(url)` | URL 像下载（扩展名 / blob: / data:）→ 接管并**返回 `null`**（不弹窗）；普通网页 URL 原样放行 |
+| `HTMLFormElement.prototype.submit` / `requestSubmit` | **GET** 表单拼成带参 URL 接管；**POST** 表单放行（不重放 body） |
+| `URL.createObjectURL` / `revokeObjectURL` | 记 `blob URL → Blob`（LRU 32），`a.click` 拦截时直接**Blob 直存**、不联网、可改名 |
+| `fetch` / `XMLHttpRequest.prototype.open` | **只记录**（最近 100 条，`__MSDL__.hooks.status().recent`），不碰响应 |
+| 不拦 | `location.href` / `iframe.src`（原生导航，补丁会破坏路由）/ `showSaveFilePicker`（与内置 FS 方案冲突）/ POST 表单 / iframe 内脚本（`@noframes`） |
+
+- 自己落盘的 `<a>` 带 `data-msdl-own`，且落盘期间 `withHooksSuppressed()` 计数 > 0 → 钩子不拦自己。
+- 接管失败（创建任务抛错）返回 `false` → 放行原动作，**绝不吞掉页面的下载**。
+- 每个任务卡片会标注来源，如 `Blob 直存（钩子） · 钩子: window.open`。
+- 开关：面板「点击即接管下载 / 媒体也直接接管 / 拦截页面下载函数」，或油猴菜单，或 `__MSDL__.settings`。
+
+### 隔离世界 vs 页面世界（实测）
+
+- **Tampermonkey 5.5.1（MV3 + 允许用户脚本）**：脚本主体跑在隔离沙箱（`window.__MSDL__` 页面看不到、`document.visibilityState` 共享），但 `unsafeWindow` 是页面真实 window —— 在上面打的原型补丁**确实落到页面世界**：页面里 `String(window.open)` / `String(HTMLAnchorElement.prototype.click)` / `String(URL.createObjectURL)` 都变成了我们的函数，`window.open('…/x.exe')` 真被杀掉了。
+- **Violentmonkey 2.50.0（MV3）**：设定「注入模式 = page」后实测仍是隔离世界（`__MSDL__` 对页面不可见），页面原型是否被 `unsafeWindow` 代理到需按版本确认；隔离世界下 DOM 层的点击接管照常工作，函数钩子自动降级（不生效也不报错）。
+- 想让 `__MSDL__` 对页面可见用于调试：TM 用 `@grant none` 路线（本脚本需要 GM_* 所以不会）；VM 目前没有该模式。
+
+### 看门狗（防止管理器挂死）
+
+实测 TM 里 `GM_download` 有时既不 `onload` 也不 `onerror`（请求被卡住，永远是 `0 B / 未知`）。看门狗：任何运行中任务若 **20 s 内字节零增长**（`settings.stallMs` 可调）→ 强制中止并走回退链；卡在非零进度则 60 s 判死。任务栏会显示 `20 秒无任何进度/回调，已中止并换方案`。
+
 ## 6. 测试
 
 三层，全部可自动化（`agent-browser` 实操验证过）：
 
 ```bash
-./test/run-harness.sh          # modern + legacy 两种垫片模式，18 用例 ×2
+./test/run-harness.sh          # modern + legacy 两种垫片模式，28 用例 ×2
 ```
 
 ### 6.1 纯函数 + GM 垫片（`test/harness.html` + `test/gm-shim.js`）
 
 - `test/server.py`：可验证的下载端点。文件内容按 offset 确定性生成（64 KiB 平铺块），所以**任意 Range 拼接结果与整文件一致**；`/hash?size=N` 给出期望 sha256。可模拟：支持/不支持 Range、有无 CORS、有无 `Content-Disposition`、限速、302、404、跨域（`127.0.0.2` 与 `127.0.0.1` 不同源）。
 - `test/gm-shim.js`：用页面能力模拟 `GM_download` / `GM_xmlhttpRequest` / 菜单 / 存储，并拦截 `<a download>` 取证（文件名 + 字节数 + sha256），可选阻止真实存盘。`?legacy=1` 只暴露 `GM_*` 全局，用来覆盖旧管理器的分支。
-- 18 个用例覆盖：文件名清洗、模板、CD 解析、方案矩阵、五种方案真实下载、Range 拒绝 + 自动回退、404、CORS 成功/失败、进度-速度-ETA-百分比采样（限速 6 MiB@3 MiB/s）、中途中止不落盘、native 改名、`fetch_to_file` 无手势时的可读报错、批量 `{index}/{total}`、**浅色/深色下 11 个关键元素的文字对比度 ≥ 4.5**。
+- 28 个用例覆盖：文件名清洗、模板、CD 解析、方案矩阵、五种方案真实下载、Range 拒绝 + 自动回退、404、CORS 成功/失败、进度-速度-ETA-百分比采样（限速 6 MiB@3 MiB/s）、中途中止不落盘、native 改名、`fetch_to_file` 无手势时的可读报错、批量 `{index}/{total}`、**浅色/深色下 11 个关键元素的文字对比度 ≥ 4.5**、点击接管（裸左键 / Ctrl 放行 / 媒体开关）、钩子（a.click+Blob 直存 / 普通文件 URL / window.open 跨域 / GET form / fetch·XHR 记录 / 关开关放行）、看门狗（`/hang` 零进度 → 数秒内自动中止）。
 
 ### 6.2 真实油猴（Violentmonkey MV3 v2.50.0）
 
@@ -144,11 +186,29 @@ agent-browser --session vmt --cdp 9444 open chrome://extensions
 | Range 分片 4 路 × 6 MiB | 完成，`chunked-slow.bin` 哈希与整文件一致 |
 | 实时进度（8 MiB @ 1 MB/s） | `下载中 · 90.6% · 7.25 MB / 8.00 MB · 1.05 MB/s · ETA <1s`，完成后 `用时 00:07 · 均速 1.03 MB/s` |
 
-### 6.3 端到端落盘校验
+### 6.3 真实 Tampermonkey 5.5.1（MV3）实测
+
+从 Chrome 应用商店下载 CRX（解包后 `Extensions.loadUnpacked`），`chrome://extensions` 打开「允许运行用户脚本」，在 TM 控制台新建脚本写入代码（Ctrl+S）。`test/real.html` 上实测（全新 profile，全部真实落盘到 `~/download`）：
+
+| 场景 | 结果 |
+|---|---|
+| 钩子是否打进页面世界 | `String(window.open)` / `HTMLAnchorElement.prototype.click` / `URL.createObjectURL` 均为被 patch 版本 |
+| `window.open('http://…/tm-open.exe')`（跨域） | 返回 `null` 被接管；`GM_download` 1 s 内失败 → 自动换 `GM_xhr`；`tm-open.exe` 65536 B，sha256 与服务器一致 |
+| `URL.createObjectURL(blob)` + `a.click()` | 「Blob 直存（钩子） · 钩子: a.click」；`tm2-blob.bin` 3000 B 哈希一致（`tm3` 2048 B 亦一致） |
+| 普通左键点击下载链接（无 Alt，真实鼠标） | 页面不跳转、被 preventDefault、任务创建；`GM_download` 卡 20 s → 看门狗 → `GM_xhr` → `tm2-plain.bin` 生成状态 done |
+| GET `form.submit()` | 接管并带表单参数；同上经看门狗回退 GM_xhr 后保存 20480 B，sha256 一致 |
+| 跨域 `GM_xmlhttpRequest` | TM 会打开 `chrome-extension://…/ask.html` 让用户点「允许」；自动化里没人点 → 20 s 后失败（不是脚本 bug） |
+
+### 6.4 端到端落盘校验
 
 把 `<a download>` 拦截关掉（`__SHIM__.blockReal = false`）后，用 `sha256sum` 对比服务器 `/hash` 输出，确认文件名（含中文）、字节数、内容三者都对。
 
 ## 7. 已知限制 / 踩坑记录
+
+0. **Tampermonkey MV3 沙箱里脚本顶层注册的 `setInterval` 回调不会触发**（`setTimeout` 正常，实测 `data-*` 打点 3 s 仍是 `null`）。所以速度/ETA 采样与看门狗改成了"自续 `setTimeout` 链"，并从 `init()` 里启动；另外后台标签页 `requestAnimationFrame` 会暂停，隐藏时绘制回退成 `setTimeout(60ms)`。
+0. **跨世界 Blob**：TM 沙箱（隔离世界）拿页面世界 `new Blob()` 去做 `URL.createObjectURL`，生成的文件点 `a.click()` 后**不会落盘**（任务显示成功、磁盘没文件）。修法：Blob 直存前先 `await blob.arrayBuffer()` 复制到本世界再建 Blob（实测修复，哈希一致）。
+0. **Chrome 会拦截同站点连续自动下载**（会弹"允许下载多个文件"提示，自动化里看不到）；勾「始终允许」或人工点一次即可。
+0. **TM 跨域 `GM_xmlhttpRequest` 会弹权限确认页** `chrome-extension://<id>/ask.html?aid=…`（即使写了 `@connect *`）。
 
 1. **Violentmonkey MV3 把用户脚本跑在隔离世界**（CDP execution context 名为「暴力猴」，`type: isolated`）：面板 DOM 正常，但 `window.__MSDL__` 与 `GM_*` 对页面脚本不可见。所以 `test/real.html` 用「面板宿主节点是否存在」判断注入，而不是 `window.__MSDL__`。要在页面世界用 API，可在 VM 设置里把「注入模式」改成 `page`。
 2. **VM MV3 默认没有 `downloads` 权限**，`GM_download` 走 `downloadMode: 'native'`（页面锚点方式，实测能存盘）。想走浏览器下载 API 需在 VM 设置里勾「使用浏览器下载 API」——该操作会触发 `chrome.permissions.request` 的系统级弹窗，无头自动化下点不了，需人工确认。
@@ -164,7 +224,7 @@ agent-browser --session vmt --cdp 9444 open chrome://extensions
 multi-download.user.js      交付脚本（单文件，无依赖，1655 行）
 test/server.py              测试服务器（确定性内容 / Range / CORS / 限速 / CD）
 test/gm-shim.js             GM API 垫片（自测用，非交付物）
-test/harness.html           18 个自动化用例 + 结果面板
+test/harness.html           28 个自动化用例 + 结果面板
 test/real.html              真机页（无垫片，验证管理器注入）
 test/run-harness.sh         一键跑自测
 docs/screenshot-*.png       运行截图

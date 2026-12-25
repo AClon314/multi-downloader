@@ -112,6 +112,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if path == "/hang":
+            # 发完头就不动：模拟"请求挂死、零进度回调"，用来测看门狗
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "1048576")
+            self.send_header("Content-Disposition", 'attachment; filename="hang.bin"')
+            self.end_headers()
+            if body:
+                try:
+                    for _ in range(600):
+                        time.sleep(1)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+
         if path == "/hash":
             size = int(q.get("size", ["1048576"])[0])
             payload = sha_of(size).encode()

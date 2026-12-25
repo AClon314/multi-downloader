@@ -100,6 +100,7 @@
         a.href = URL.createObjectURL(blob);
         a.download = d.name || 'download';
         a.dataset.shimRec = '1';
+        a.dataset.msdlOwn = '1'; // 让脚本的 a.click 钩子放行（模拟管理器内部下载）
         document.body.appendChild(a);
         a.click();
         a.remove();
