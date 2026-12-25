@@ -2,7 +2,7 @@
 // @name         多方案下载器 · Multi-Strategy Downloader
 // @name:en      Multi-Strategy Downloader
 // @namespace    https://github.com/userscript/multi-downloader
-// @version      1.1.0
+// @version      1.1.1
 // @description  多方案下载（GM_download / GM_xmlhttpRequest / fetch+Blob / File System Access / Range 分片 / 原生）+ 点击/页面函数钩子接管（a.click / window.open / form / Blob），支持重命名（模板 + 实时编辑）与实时进度（百分比、已下载/总量、速度、ETA）
 // @description:en  Multi-strategy downloader with rename + live progress (percent, bytes, speed, ETA).
 // @author       you
@@ -31,7 +31,7 @@
   if (window.top !== window.self) return;
   if (window[NS]) return;
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
   const KB = 1024;
   const LARGE_FILE = 1500 * KB * KB; // 缓冲类方案的友好提醒阈值
   const STALL_MS = 20000; // 默认看门狗：运行中 >20s 字节零增长 → 判定挂死，中止并回退（settings.stallMs 可调）
@@ -334,95 +334,83 @@
    */
   const STRATEGIES = {
     gm_download: {
-      label: 'GM_download（扩展原生下载）',
+      label: 'GM_download（推荐，直接落盘）',
       short: 'GM_download',
       progress: 'coarse',
       memory: 'disk',
       crossOrigin: true,
       extraHeaders: 'part',
       rename: true,
-      resume: '由下载管理器决定',
       code: 'st_gm_download',
       available: () => GMAPI.hasDownload,
-      why: '油猴脚本的"官方"下载口：请求由扩展后台发出，天然绕过 CORS，直接写进系统下载目录，大文件不占页面内存。多数管理器还支持 saveAs 弹窗、断点/续传（TM native 模式）、onprogress。',
-      good: '大文件（几百 MB~GB）、需要跨域 / 需要 cookie 之外的鉴权头、想默认落到"下载"目录、要与其他下载任务统一排队。',
-      bad: '拿不到原始字节（不能解密/转码后再存）；改名只能在发起时一次性生效；文件名不能带目录；有的管理器限制并发数、个别版本 onprogress 的 total 为 0；对 blob:/data: URL 无效。',
+      good: '大文件、跨域资源、想直接存进下载目录。',
+      bad: '拿不到文件内容（不能先处理再保存）；名字只能在开始前定；blob:/data: 地址不可用。',
     },
     gm_xhr_blob: {
-      label: 'GM_xmlhttpRequest → Blob',
+      label: 'GM_xmlhttpRequest（绕跨域，先存内存）',
       short: 'GM_xhr',
       progress: 'fine',
       memory: 'ram',
       crossOrigin: true,
       extraHeaders: true,
       rename: true,
-      resume: '不支持（可 abort 后重下）',
       code: 'st_gm_xhr_blob',
       available: () => GMAPI.hasXhr,
-      why: '在扩展层做 XHR 再交给页面落盘：同样绕过 CORS，且能拿到完整响应头（Content-Disposition / Content-Length / Content-Type），配合 onprogress 给出精确进度。',
-      good: '需要精确进度条、需要读响应头猜文件名、需要在保存前做一次字节级加工（校验/解包/改扩展名）、中小文件（建议 < 1 GB）。',
-      bad: '整文件进内存：大文件容易 OOM 或卡顿，且字节要在扩展与页面间再拷一次；不支持断点续传；超时由扩展控制。',
+      good: '要精确进度、要读响应头里的文件名、保存前要改内容；1 GB 以内的文件。',
+      bad: '整个文件先放内存，太大容易卡；不能断点续传。',
     },
     fetch_blob: {
-      label: 'fetch + ReadableStream → Blob',
+      label: 'fetch（先存内存，需服务器允许跨域）',
       short: 'fetch',
       progress: 'fine',
       memory: 'ram',
       crossOrigin: false,
       extraHeaders: true,
       rename: true,
-      resume: '不支持',
       code: 'st_fetch_blob',
       available: () => typeof window.fetch === 'function',
-      why: '纯页面能力，用 ReadableStream 逐块读，进度最细腻（每块都能触发），自带页面 cookie/凭据，同源或带 CORS 的接口毫无摩擦。',
-      good: '同源文件、开放了 CORS 的 CDN/对象存储、需要携带页面登录态、要在浏览器里做流式加工（解密、解压、转码）后落盘。',
-      bad: '受 CORS 限制（无 Access-Control-Allow-Origin 直接失败，而且暴露不了 Content-Disposition 等头）；仍然要攒成 Blob 才能触发下载，大文件吃内存；不能静默写盘。',
+      good: '同源地址，或服务器允许跨域的地址；要带页面登录态；要在浏览器里先处理数据。',
+      bad: '服务器没开 CORS 就失败；也要先放内存。',
     },
     fetch_to_file: {
-      label: 'File System Access 流式写盘',
-      short: 'FS Access',
+      label: '流式写盘（Chrome 另存为）',
+      short: '流式写盘',
       progress: 'fine',
       memory: 'low',
       crossOrigin: false,
       extraHeaders: true,
       rename: true,
       needsGesture: true,
-      resume: '不支持（可 seek 续写，本脚本未实现）',
       code: 'st_fetch_to_file',
       available: () => typeof window.showSaveFilePicker === 'function' && window.isSecureContext,
-      why: '真正做到"边下边写盘"：先用系统另存为对话框选路径并命名，然后 stream 直写文件句柄，内存恒定，进度依然精确。',
-      good: '超大文件（GB 级）、想要原生"另存为"体验、想在下载过程中就看到磁盘上的文件在长大。',
-      bad: '只有 Chromium（Chrome/Edge）且需安全上下文（https / localhost）；必须在用户手势里同步弹窗（不能排队/延迟启动）；Firefox/Safari 不可用；用户在弹窗点取消即中止。',
+      good: '超大文件不占内存；自己选保存位置。',
+      bad: '只有 Chrome/Edge（https 或 localhost）；点按钮必须立刻开始，不能排队。',
     },
     chunked_range: {
-      label: 'Range 分片多连接',
-      short: 'Range x N',
+      label: '分片并发（Range，多连接）',
+      short: '分片并发',
       progress: 'fine',
       memory: 'ram',
       crossOrigin: true,
       extraHeaders: true,
       rename: true,
-      resume: '理论可续（本脚本未实现）',
       code: 'st_chunked_range',
       available: () => GMAPI.hasXhr || typeof window.fetch === 'function',
-      why: '先用 Range 探测服务器是否支持 206，再切成 N 段并发拉取，最后按序拼成 Blob。对"单连接限速"的服务器能明显提速，进度是所有分片之和。',
-      good: '服务器支持 Accept-Ranges（对象存储、nginx、大部分静态站）、单线程被限速、文件 10 MB~1 GB、想压满带宽。',
-      bad: '不支持 Range 的服务器（返回 200）直接不可用；多连接会放大服务端负载，部分站点会因此 429/封 IP；结果仍在内存里拼装；签名 URL 若把 Range 纳入签名会 403。',
+      good: '服务器支持 Range、且单连接被限速时更快。',
+      bad: '服务器不支持 Range 就报错；多连接可能被限流；拼接仍占内存。',
     },
     native: {
-      label: '原生 <a download> / 浏览器下载',
-      short: 'native',
+      label: '浏览器原生下载（<a download>）',
+      short: '原生下载',
       progress: 'none',
       memory: 'disk',
       crossOrigin: false,
       extraHeaders: false,
       rename: '仅同源生效',
-      resume: '由浏览器决定',
       code: 'st_native',
       available: () => 'download' in document.createElement('a'),
-      why: '最朴素的一条路：把 URL 塞给浏览器下载管理器，零内存、零脚本参与。',
-      good: '同源直链、需要浏览器自带的断点续传/失败重试/分块下载、脚本被判"多余"时的兜底。',
-      bad: '完全没有进度回调（脚本不知道下了多少）；跨域时 download 属性被忽略，会直接跳转打开文件；不能加自定义请求头；必须在用户手势内触发。',
+      good: '同源直链兜底；想用浏览器自带的续传和重试。',
+      bad: '没有进度；跨域时文件名无效，会直接在页面打开。',
     },
   };
 
@@ -889,7 +877,7 @@
         }
       } catch (_) {}
 
-      // (5) fetch / XHR：只记录地址（不碰响应，避免破坏页面；面板「扫页面媒体」/API 可查）
+      // (5) fetch / XHR：只记录地址（不碰响应，避免破坏页面；面板「找本页下载」或 __MSDL__.hooks.status() 可查）
       try {
         if (typeof P.fetch === 'function') {
           const of = P.fetch;
@@ -935,7 +923,7 @@
       if (blob) HOOKS.state.counts.blobSave++;
       // 钩子由页面脚本触发，通常无用户手势
       startTask(t, false);
-      toast('已接管下载 [' + info.via + '] ' + (t.name || ''));
+      toast('已接管下载：' + (t.name || '') + '（' + info.via + '）');
       return true;
     } catch (_) {
       return false;
@@ -1138,13 +1126,21 @@
         schedulePaint(t);
         await new Promise((r) => setTimeout(r, 0));
         saveBlobToDisk(blob, ctx.resolveName());
-        res = { saved: true, note: 'Blob 直存（钩子）' };
+        res = { saved: true, note: '已保存页面里的 Blob' };
       } else {
         res = await runner(ctx);
       }
       if (!res || !res.saved) throw new Error('下载未完成');
       t.status = 'done';
-      t.note = (res.note || '') + (t.via ? ' · 钩子: ' + t.via : '');
+      t.note = (res.note || '') + (t.via ? ' · 来自 ' + t.via : '');
+      // 自动回退成功 → 把能用的方案设为默认（同步下拉框 + GM_setValue 持久化）
+      if (t._autoFrom && t._autoFrom !== t.strategy) {
+        settings.strategy = t.strategy;
+        kvSet('strategy', t.strategy);
+        if (ui) ui.strategySelect.value = t.strategy;
+        t.note += '（已设为默认方案）';
+      }
+      t._autoFrom = '';
       t.endedAt = Date.now();
       if (!t.total) t.total = t.loaded;
       t.loaded = Math.max(t.loaded, t.total || 0);
@@ -1201,7 +1197,8 @@
     t._fallbacks++;
     t.status = 'queued';
     t.error = null;
-    t.note = '方案 ' + STRATEGIES[t.strategy].short + ' 失败（' + msg + '），自动切换 ' + STRATEGIES[next].short;
+    if (!t._autoFrom) t._autoFrom = t.strategy; // 记住原始方案：成功后把能用的方案设为默认
+    t.note = STRATEGIES[t.strategy].short + ' 失败（' + msg + '），换 ' + STRATEGIES[next].short + ' 再试';
     t.strategy = next;
     setTimeout(() => startTask(t, false), 0);
     renderTasks();
@@ -1514,7 +1511,7 @@
     } catch (_) {}
     if (!styled) root.appendChild(el('style', { text: CSS }));
 
-    const launcher = el('button', { class: 'launcher', title: '多方案下载器 (Alt+点击链接可直接下载)', text: '⤓' }, [
+    const launcher = el('button', { class: 'launcher', title: '多方案下载器', text: '⤓' }, [
       el('span', { class: 'badge', text: '0' }),
     ]);
     const badge = launcher.querySelector('.badge');
@@ -1533,15 +1530,15 @@
     const concurrencySelect = el('select', { class: 'select' });
     for (const n of [1, 2, 3, 4, 6, 8]) concurrencySelect.appendChild(el('option', { value: String(n), text: n + ' 路' }));
     const headerInput = el('input', { class: 'input mono', type: 'text', placeholder: 'X-Token: abc（可选，每行一个）' });
-    const urlArea = el('textarea', { class: 'textarea', placeholder: '粘贴直链，一行一个；也支持拖拽链接/图片/视频到面板' });
+    const urlArea = el('textarea', { class: 'textarea', placeholder: '粘贴下载地址，一行一个；也可以把链接拖到面板上' });
     const takeoverBox = el('input', { type: 'checkbox' });
     const mediaBox = el('input', { type: 'checkbox' });
     const hooksBox = el('input', { type: 'checkbox' });
     const autoFallbackBox = el('input', { type: 'checkbox' });
 
-    const addBtn = el('button', { class: 'btn primary', text: '添加并下载' });
-    const scanBtn = el('button', { class: 'btn', text: '扫页面媒体', title: '把当前页面的链接/图片/音视频地址填入上面的输入框' });
-    const pasteBtn = el('button', { class: 'btn', text: '从剪贴板' });
+    const addBtn = el('button', { class: 'btn primary', text: '开始下载' });
+    const scanBtn = el('button', { class: 'btn', text: '找本页下载', title: '把当前页面里像文件的链接和图片/视频地址填进上面的输入框' });
+    const pasteBtn = el('button', { class: 'btn', text: '读剪贴板' });
     const clearBtn = el('button', { class: 'btn ghost', text: '清空已完成' });
 
     const tasksBox = el('div', { class: 'tasks' });
@@ -1549,25 +1546,28 @@
     const themeBtn = el('button', { class: 'btn tiny ghost', text: '🌓', title: '主题：自动 / 浅色 / 深色', onclick: () => cycleTheme() });
 
     const help = el('details', { class: 'help' }, [
-      el('summary', { text: '各方案适用 / 不适用场景（点击展开）' }),
-      el('p', { class: 'desc' }, [document.createTextNode(
-        '点击接管：左键点下载类链接（download 属性 / blob:、data: / 路径以 .zip .exe .pdf… 结尾）直接接管，无需按键；' +
-        'Ctrl/Cmd/Shift+点击仍交给浏览器（开新标签）。媒体默认需 Alt+点击，勾「媒体也直接接管」后可裸点。' +
-        '页面钩子（a.click / window.open / GET form / createObjectURL）需运行在页面世界（Tampermonkey 或管理器「注入模式=page」），' +
-        '隔离世界下自动降级；POST form、location.href、iframe.src、showSaveFilePicker 不拦（浏览器原生行为，拦了会破坏页面）。'
-      )]),
+      el('summary', { text: '方案怎么选' }),
       el(
         'div',
         {},
         Object.keys(STRATEGIES).map((k) => {
-          const s = STRATEGIES[k];
+          const st = STRATEGIES[k];
           return el('div', { class: 'item' }, [
-            el('h4', { text: s.label }),
-            el('p', { class: 'desc' }, [el('span', { class: 'good', text: '✔ 适用：' }), document.createTextNode(s.good)]),
-            el('p', { class: 'desc' }, [el('span', { class: 'bad', text: '✘ 不适用：' }), document.createTextNode(s.bad)]),
+            el('h4', { text: st.label }),
+            el('p', { class: 'desc' }, [el('span', { class: 'good', text: '✔ ' }), document.createTextNode(st.good)]),
+            el('p', { class: 'desc' }, [el('span', { class: 'bad', text: '✘ ' }), document.createTextNode(st.bad)]),
           ]);
         })
       ),
+    ]);
+
+    const helpTakeover = el('details', { class: 'help' }, [
+      el('summary', { text: '「点击下载就接管」和「网页脚本下载」有什么区别' }),
+      el('div', {}, [
+        el('p', { class: 'desc' }, [document.createTextNode('「点击下载就接管」：你自己去点页面上的下载链接时，脚本接过来下。只要浏览器能点，哪个管理器都能用。')]),
+        el('p', { class: 'desc' }, [document.createTextNode('「网页脚本下载」：网页 JS 自己触发的下载（window.open、a.click、表单提交、Blob），平时会绕过面板直接弹浏览器下载，勾上就也交给面板。它要改写页面里的函数，所以需要脚本跑在页面环境 —— Tampermonkey 可以，Violentmonkey 默认不行（不勾也不影响点击下载）。')]),
+        el('p', { class: 'desc' }, [document.createTextNode('补充：Ctrl/Shift+点击不拦；Alt+点击可以临时强制接管任意链接或图片。')]),
+      ]),
     ]);
 
     const panel = el('div', { class: 'panel' }, [
@@ -1580,19 +1580,20 @@
         el('div', { class: 'grid' }, [
           el('label', { class: 'field' }, [document.createTextNode('下载方案'), strategySelect]),
           el('label', { class: 'field' }, [document.createTextNode('文件名模板'), tplInput]),
-          el('label', { class: 'field' }, [document.createTextNode('分片连接数（Range 方案）'), concurrencySelect]),
+          el('label', { class: 'field' }, [document.createTextNode('分片连接数（仅"分片并发"用）'), concurrencySelect]),
           el('label', { class: 'field' }, [document.createTextNode('额外请求头')]), headerInput],
         ),
         el('div', { class: 'row', style: 'gap:6px 12px' }, [
-          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '不带任何按键，点下载类链接（有 download 属性 / blob:、data: / 以 .zip .exe .pdf 等结尾）直接由本脚本接管' }, [takeoverBox, document.createTextNode('点击即接管下载')]),
-          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: 'img / video / audio 上直接点也接管（默认只接管链接，媒体需 Alt+点击）' }, [mediaBox, document.createTextNode('媒体也直接接管')]),
-          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: 'monkey patch：a.click() / window.open() / form.submit()·requestSubmit() / URL.createObjectURL / fetch·XHR 记录' }, [hooksBox, document.createTextNode('拦截页面下载函数')]),
-          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer' }, [autoFallbackBox, document.createTextNode('失败自动换方案')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '点下载类链接（有 download 属性、blob:/data:、.zip/.exe/.pdf 等）时直接接管，不用按 Alt。Ctrl/Shift+点击不拦。' }, [takeoverBox, document.createTextNode('点击下载就接管')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '直接点图片或视频也当下载接管（默认不勾，避免影响看图、播视频）。' }, [mediaBox, document.createTextNode('图片/视频也接管')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '接管网页 JS 自己触发的下载：window.open、a.click、表单提交、Blob。需要脚本跑在页面里，Tampermonkey 可以，Violentmonkey 默认不行。' }, [hooksBox, document.createTextNode('网页脚本下载')]),
+          el('label', { class: 'hint', style: 'display:flex;gap:5px;align-items:center;cursor:pointer', title: '当前方案失败时自动试别的方案；哪个成功了就把它设为默认。' }, [autoFallbackBox, document.createTextNode('失败自动换方案')]),
         ]),
         urlArea,
-        el('div', { class: 'row' }, [addBtn, scanBtn, pasteBtn, el('span', { class: 'hint', text: '模板变量：{name} {ext} {orig} {host} {date} {time} {index}' })]),
+        el('div', { class: 'row' }, [addBtn, scanBtn, pasteBtn, el('span', { class: 'hint', text: '模板可用：{name} {ext} {orig} {host} {date} {time} {index}' })]),
         tasksBox,
         help,
+        helpTakeover,
       ]),
       el('div', { class: 'foot' }, [summary, clearBtn]),
     ]);
@@ -1659,14 +1660,14 @@
         if (txt) urlArea.value = urlArea.value ? urlArea.value + '\n' + txt : txt;
       } catch (e) {
         urlArea.focus();
-        toast('浏览器拒绝了剪贴板读取，请手动粘贴');
+        toast('浏览器不让读剪贴板，请手动粘贴');
       }
     });
     scanBtn.addEventListener('click', () => {
       const found = collectMediaUrls();
-      if (!found.length) { toast('未发现可下载的链接/媒体'); return; }
+      if (!found.length) { toast('这页没找到像下载的链接或图片/视频'); return; }
       urlArea.value = found.join('\n');
-      toast('发现 ' + found.length + ' 个候选地址');
+      toast('找到 ' + found.length + ' 个地址，已填入输入框');
     });
     clearBtn.addEventListener('click', () => {
       for (let i = tasks.length - 1; i >= 0; i--) {
@@ -1951,6 +1952,7 @@
           t.loaded = 0;
           t.error = null;
           t._fallbacks = 0;
+          t._autoFrom = '';
           renderTasks();
           startTask(t, 'gesture');
         }));
@@ -1980,6 +1982,7 @@
             t.error = null;
             t.note = '';
             t._fallbacks = 2; // 手动选择后不再自动回退
+            t._autoFrom = '';
             renderTasks();
             startTask(t, 'gesture');
           },
@@ -2066,25 +2069,25 @@
 
     if (GMAPI.registerMenu) {
       try {
-        GMAPI.registerMenu('打开多方案下载器', () => togglePanel(true));
-        GMAPI.registerMenu('从剪贴板添加下载', async () => {
+        GMAPI.registerMenu('打开下载面板', () => togglePanel(true));
+        GMAPI.registerMenu('下载剪贴板里的地址', async () => {
           try {
             const txt = await navigator.clipboard.readText();
             if (txt) addUrls(txt.split(/\s+/).filter(Boolean), 'gesture');
           } catch (e) { toast('剪贴板读取被拒绝'); }
         });
-        GMAPI.registerMenu('切换主题（自动 / 浅色 / 深色）', () => cycleTheme());
-        GMAPI.registerMenu('切换点击即接管下载（当前：' + (settings.takeoverClick ? '开' : '关') + '）', () => {
+        GMAPI.registerMenu('切换主题（自动/浅色/深色）', () => cycleTheme());
+        GMAPI.registerMenu('切「点击下载就接管」（当前：' + (settings.takeoverClick ? '开' : '关') + '）', () => {
           settings.takeoverClick = !settings.takeoverClick;
           kvSet('takeoverClick', settings.takeoverClick);
           if (ui) applySettingsToUI();
-          toast('点击即接管下载：' + (settings.takeoverClick ? '已开启' : '已关闭'));
+          toast('点击下载就接管：' + (settings.takeoverClick ? '开' : '关'));
         });
-        GMAPI.registerMenu('切换页面下载函数钩子（当前：' + (settings.hooks ? '开' : '关') + '）', () => {
+        GMAPI.registerMenu('切「网页脚本下载」（当前：' + (settings.hooks ? '开' : '关') + '）', () => {
           settings.hooks = !settings.hooks;
           kvSet('hooks', settings.hooks);
           if (ui) applySettingsToUI();
-          toast('页面下载函数钩子：' + (settings.hooks ? '已开启' : '已关闭'));
+          toast('网页脚本下载：' + (settings.hooks ? '开' : '关'));
         });
       } catch (_) {}
     }

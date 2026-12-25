@@ -189,6 +189,23 @@
     assertEq(rec.sha256, await shaOf(size), '回退下载内容正确');
   });
 
+  test('自动回退成功后：下拉框同步 + GM_setValue 持久化', async () => {
+    __MSDL__.settings.autoFallback = true;
+    const sr = document.querySelector('#msdl-host').shadowRoot;
+    const sel = sr.querySelector('.panel select'); // 面板第一个 select = 下载方案
+    sel.value = 'chunked_range';
+    sel.dispatchEvent(new Event('change'));
+    const size = 128 << 10;
+    const res = await __MSDL__.download({ url: dlUrl(ORIGIN, size, 'ranges=0'), wait: true });
+    assert(res.ok, '回退后应成功：' + (res.error || ''));
+    assertNE(res.task.strategy, 'chunked_range', '应换到别的方案');
+    assertEq(__MSDL__.settings.strategy, res.task.strategy, 'settings 应切到能用的方案');
+    assertEq(sel.value, res.task.strategy, '下拉框应同步');
+    await sleep(60);
+    const kv = JSON.parse(localStorage.getItem('msdl.shim.kv.v1') || '{}');
+    assertEq(kv.strategy, res.task.strategy, '应写入持久化存储');
+  });
+
   test('404 → 失败状态与可读错误', async () => {
     __MSDL__.settings.autoFallback = false;
     const { res } = await runDownload({ url: ORIGIN + '/404', strategy: 'fetch_blob' });
